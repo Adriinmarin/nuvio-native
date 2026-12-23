@@ -119,6 +119,11 @@ pub fn of(m: &PmsMovie) -> TileFacts<'_> {
         added_at: m.added_at,
         // No surface opts in here: a deck builds its own keys and sets this itself.
         deck: None,
+        // Fork Nuvio: a Nuvio account collection folder carries the collection's focus-glow switch;
+        // every ordinary row keeps the shared glow. The emoji face is only meaningful when the
+        // folder has no cover artwork, which is also when `thumb` is empty.
+        focus_glow: m.collection_folder.as_ref().is_none_or(|f| f.focus_glow_enabled),
+        cover_emoji: m.collection_folder.as_ref().and_then(|f| f.cover_emoji.as_deref()),
     }
 }
 
@@ -224,6 +229,25 @@ mod tests {
         m.unwatched = !watched;
         m.resume_ms = resume_ms;
         m
+    }
+
+    /// Fork Nuvio: account-folder visual facts reach the shared card renderer.
+    #[test]
+    fn a_collection_folder_carries_its_focus_glow_switch_and_emoji_face() {
+        let mut folder = PmsMovie::default();
+        folder.collection_folder = Some(plx_plex::plex::NuvioCollectionFolderWire {
+            tile_shape: "SQUARE".into(),
+            focus_glow_enabled: false,
+            cover_emoji: Some("🎬".into()),
+            ..Default::default()
+        });
+        let facts = of(&folder);
+        assert!(!facts.focus_glow);
+        assert_eq!(facts.cover_emoji, Some("🎬"));
+        let plain = PmsMovie::default();
+        let ordinary = of(&plain);
+        assert!(ordinary.focus_glow, "ordinary titles keep the shared focus glow");
+        assert_eq!(ordinary.cover_emoji, None);
     }
 
     #[test]

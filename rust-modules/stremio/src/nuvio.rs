@@ -1019,6 +1019,129 @@ mod tests {
 /// Safe account diagnostics supplied by the shim: callers must pass only fixed categories/statuses.
 pub fn log_account_event(message: &str) { plx_base::eventlog::log(message); }
 
+/// The body of one `sync_pull_collections` request. Kept factored so the shape is pinned without
+/// a network call and no caller can drift onto a per-item or credential-bearing payload.
+fn collections_pull_body(profile: &str) -> Result<Value> {
+    let pid = library_profile(profile)?;
+    Ok(json!({"p_profile_id": pid}))
+}
+
+/// Pull the account's complete collections payload for one profile. Read-only: there is no
+/// `sync_push_collections` in Native. The response may be the RPC row array, a flat blob or a
+/// JSON string — [`crate::nuvio_collections::parse_collections_rpc`] normalises all of them.
+pub fn pull_collections(session: &Session, profile: &str) -> Result<Vec<crate::nuvio_collections::NuvioCollection>> {
+    if session.access_token.trim().is_empty() {
+        return Err(Error::Status(401));
+    }
+    let c = require_config()?;
+    let body = collections_pull_body(profile)?;
+    let fresh_session = fresh(session)?;
+    let v = ok(call(
+        &c,
+        "POST",
+        "/rest/v1/rpc/sync_pull_collections",
+        Some(&fresh_session.access_token),
+        Some(&body),
+        false,
+    )?)?;
+    crate::nuvio_collections::parse_collections_rpc(&v)
+}
+
+/// Apply one already-parsed remote pull to the profile's durable mirror, returning whether the
+/// row changed. Identical payloads are not rewritten; a corrupt local row is replaced by a valid
+/// remote one. A caller that failed to parse/pull never reaches this function, so a failed pull
+/// cannot clear the mirror.
+pub fn apply_collections_pull(
+    store: &plx_nuvio_store::Store,
+    profile: &str,
+    collections: &[crate::nuvio_collections::NuvioCollection],
+) -> Result<bool> {
+    let remote = crate::nuvio_collections::canonical_store_bytes(collections)
+        .map_err(|e| Error::Parse(format!("cannot encode collections: {e}")))?;
+    if let Some(local) = plx_nuvio_store::collections::load_from(store, profile) {
+        if local == remote {
+            return Ok(false);
+        }
+        // Compare canonicalised local bytes too: an older build may have written an equivalent
+        // payload with a different key order. Only a VALID local payload may short-circuit the
+        // rewrite — corrupt bytes parse leniently as empty and would otherwise make a corrupt row
+        // look identical to an empty remote, leaving the corruption in place.
+        let valid_local = serde_json::from_slice::<Value>(&local).ok()
+            .and_then(|value| crate::nuvio_collections::parse_collections_rpc(&value).ok());
+        let local_canonical = valid_local
+            .as_deref()
+            .and_then(|collections| crate::nuvio_collections::canonical_store_bytes(collections).ok());
+        if local_canonical.as_deref() == Some(remote.as_slice()) {
+            return Ok(false);
+        }
+    }
+    plx_nuvio_store::collections::save_to(store, profile, &remote)
+        .map_err(|e| Error::Parse(format!("cannot save collections mirror: {e}")))?;
+    Ok(true)
+}
+
+/// Pull the account collections and update the durable mirror, respecting the shared backoff.
+/// `store` is optional for memory-only test/degraded shims: the network pull still happens, but
+/// nothing is persisted. Returns whether the profile's written payload changed.
+pub fn refresh_collections(
+    session: &Session,
+    profile: &str,
+    store: Option<&plx_nuvio_store::Store>,
+) -> Result<bool> {
+    refresh_collections_guarded(session, profile, store, || true)
+}
+
+/// Like [`refresh_collections`], with a supersession check run after the network pull and before
+/// the durable write. A sign-out or profile switch that lands during a slow pull bumps the shim's
+/// profile generation; when `still_current` answers false the landed rows are dropped instead of
+/// resurrecting a mirror the user just cleared or writing one profile's data over another's.
+pub fn refresh_collections_guarded(
+    session: &Session,
+    profile: &str,
+    store: Option<&plx_nuvio_store::Store>,
+    still_current: impl FnOnce() -> bool,
+) -> Result<bool> {
+    let _ = library_profile(profile)?;
+    if !available() {
+        return Err(Error::Parse("Nuvio account backend is not configured in this build".into()));
+    }
+    let now = std::time::Instant::now();
+    if !crate::nuvio_collections::pull_backoff_allows(now) {
+        return Ok(false);
+    }
+    let collections = match pull_collections(session, profile) {
+        Ok(collections) => {
+            crate::nuvio_collections::note_pull_success();
+            collections
+        }
+        Err(error) => {
+            crate::nuvio_collections::note_pull_failure(now);
+            return Err(error);
+        }
+    };
+    apply_collections_pull_result_if(store, profile, Ok(collections), still_current)
+}
+
+/// The write half of [`refresh_collections`], separated so a failed pull can be shown to leave
+/// the durable mirror untouched without a live backend. A successful pull is the only branch that
+/// can reach `apply_collections_pull` and therefore the only branch that can write or clear. The
+/// guard runs before that write so a superseded pull cannot recreate a cleared mirror.
+fn apply_collections_pull_result_if(
+    store: Option<&plx_nuvio_store::Store>,
+    profile: &str,
+    pulled: Result<Vec<crate::nuvio_collections::NuvioCollection>>,
+    still_current: impl FnOnce() -> bool,
+) -> Result<bool> {
+    let collections = pulled?;
+    if !still_current() {
+        return Ok(false);
+    }
+    match store {
+        Some(store) => apply_collections_pull(store, profile, &collections),
+        None => Ok(false),
+    }
+}
+
 /// Account-backed My List, paged with the same RPC as NuvioTVSmart.
 /// These rows may include private addon fields; callers must never log the raw response.
 pub fn saved_library(session: &Session, profile: &str) -> Result<Vec<crate::model::MetaPreview>> {
@@ -1510,5 +1633,131 @@ mod library_tests {
         assert_eq!(p.imdb_rating.as_deref(),Some("8.7"));
         assert_eq!(p.type_,"movie");
         assert!(library_preview(&json!({"name":"missing identity"})).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod collection_sync_tests {
+    use super::*;
+
+    fn store(label: &str) -> (std::path::PathBuf, std::sync::Arc<plx_nuvio_store::Store>) {
+        let dir = std::env::temp_dir().join(format!("{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.clone(), plx_nuvio_store::Store::open_at(&dir.join("nuvio.redb")).unwrap())
+    }
+
+    #[test]
+    fn the_pull_body_carries_only_the_profile_id_and_refuses_garbage() {
+        assert_eq!(collections_pull_body("2").unwrap(), json!({"p_profile_id": 2}));
+        assert!(collections_pull_body("").is_err());
+        assert!(collections_pull_body("0").is_err());
+        assert!(collections_pull_body("nope").is_err());
+    }
+
+    #[test]
+    fn a_pull_is_profile_scoped_and_never_inherits_profile_one() {
+        let (dir, store) = store("nuvio-collections-pull-profile");
+        let one = crate::nuvio_collections::parse_collections_payload(&json!([
+            {"id": "c1", "title": "One", "folders": []}
+        ]));
+        let two = crate::nuvio_collections::parse_collections_payload(&json!([
+            {"id": "c2", "title": "Two", "folders": []}
+        ]));
+        assert!(apply_collections_pull(&store, "1", &one).unwrap());
+        assert!(apply_collections_pull(&store, "2", &two).unwrap());
+        let stored_two = plx_nuvio_store::collections::load_from(&store, "2").unwrap();
+        let parsed_two = crate::nuvio_collections::parse_stored(&stored_two);
+        assert_eq!(parsed_two[0].id, "c2");
+        let stored_one = plx_nuvio_store::collections::load_from(&store, "1").unwrap();
+        assert_eq!(crate::nuvio_collections::parse_stored(&stored_one)[0].id, "c1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn identical_pull_is_not_rewritten_and_a_new_one_replaces_the_row() {
+        let (dir, store) = store("nuvio-collections-pull-stable");
+        let first = crate::nuvio_collections::parse_collections_payload(&json!([
+            {"id": "c", "title": "C", "folders": []}
+        ]));
+        assert!(apply_collections_pull(&store, "1", &first).unwrap());
+        assert!(!apply_collections_pull(&store, "1", &first).unwrap(), "same payload is not rewritten");
+        let second = crate::nuvio_collections::parse_collections_payload(&json!([
+            {"id": "c", "title": "C", "pinToTop": true, "folders": []}
+        ]));
+        assert!(apply_collections_pull(&store, "1", &second).unwrap());
+        let parsed = crate::nuvio_collections::parse_stored(
+            &plx_nuvio_store::collections::load_from(&store, "1").unwrap(),
+        );
+        assert!(parsed[0].pin_to_top);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_corrupt_local_mirror_is_replaced_on_a_valid_pull() {
+        let (dir, store) = store("nuvio-collections-pull-corrupt");
+        plx_nuvio_store::collections::save_to(&store, "1", b"{not json").unwrap();
+        let remote = crate::nuvio_collections::parse_collections_payload(&json!([
+            {"id": "ok", "title": "OK", "folders": []}
+        ]));
+        assert!(apply_collections_pull(&store, "1", &remote).unwrap());
+        let parsed = crate::nuvio_collections::parse_stored(
+            &plx_nuvio_store::collections::load_from(&store, "1").unwrap(),
+        );
+        assert_eq!(parsed[0].id, "ok");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_local_mirror_is_rewritten_even_when_the_remote_is_empty() {
+        let (dir, store) = store("nuvio-collections-pull-corrupt-empty");
+        plx_nuvio_store::collections::save_to(&store, "1", b"{not json").unwrap();
+        assert!(apply_collections_pull(&store, "1", &[]).unwrap());
+        let stored = plx_nuvio_store::collections::load_from(&store, "1").unwrap();
+        assert_eq!(stored, br#"{"collections":[]}"#);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_pull_leaves_the_durable_mirror_untouched() {
+        let (dir, store) = store("nuvio-collections-pull-failure");
+        let original = crate::nuvio_collections::parse_collections_payload(&json!([
+            {"id": "keep", "title": "Keep", "folders": []}
+        ]));
+        assert!(apply_collections_pull(&store, "1", &original).unwrap());
+        let before = plx_nuvio_store::collections::load_from(&store, "1").unwrap();
+        assert!(apply_collections_pull_result_if(Some(&store), "1", Err(Error::Status(503)), || true).is_err());
+        assert_eq!(plx_nuvio_store::collections::load_from(&store, "1").unwrap(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pull_superseded_by_sign_out_never_recreates_the_mirror() {
+        let (dir, store) = store("nuvio-collections-pull-superseded");
+        let remote = crate::nuvio_collections::parse_collections_payload(&json!([
+            {"id": "old", "title": "Old account", "folders": []}
+        ]));
+        // A sign-out lands while the pull is in flight: its generation check answers false.
+        let wrote = apply_collections_pull_result_if(Some(&store), "1", Ok(remote), || false).unwrap();
+        assert!(!wrote, "a superseded pull is dropped");
+        assert!(plx_nuvio_store::collections::load_from(&store, "1").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn large_payload_round_trips_through_the_mirror() {
+        let (dir, store) = store("nuvio-collections-pull-large");
+        let folders: Vec<Value> = (0..1200)
+            .map(|i| json!({"id": format!("f{i}"), "title": format!("F{i}")}))
+            .collect();
+        let payload = crate::nuvio_collections::parse_collections_payload(&json!([
+            {"id": "big", "title": "Big", "folders": folders}
+        ]));
+        assert!(apply_collections_pull(&store, "1", &payload).unwrap());
+        let bytes = plx_nuvio_store::collections::load_from(&store, "1").unwrap();
+        assert!(bytes.len() > 100_000);
+        assert_eq!(crate::nuvio_collections::parse_stored(&bytes)[0].folders.len(), 1200);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

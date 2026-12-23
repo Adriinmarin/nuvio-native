@@ -1178,11 +1178,12 @@ fn top_band_bottom() -> f32 {
 /// The shelf column of a page of `rows` shelves: poster shelves all the way down, or (`deck_first`)
 /// with the Continue Watching deck of stills on top, which has a pitch of its own. PRODUCTION's
 /// own geometry (`ShelfColumn`), never a copy of it.
-fn column(rows: usize, deck_first: bool) -> ShelfColumn<impl Fn(usize) -> HomeRowKind> {
+fn column(rows: usize, deck_first: bool) -> ShelfColumn<impl Fn(usize) -> HomeRowKind, impl Fn(usize) -> RowStyle> {
     ShelfColumn {
         rows,
         policy: crate::registry::captions::policy(),
         kind_of: move |i| if deck_first && i == 0 { HomeRowKind::Deck } else { HomeRowKind::Poster },
+        style_of: move |i| if deck_first && i == 0 { RowStyle::STILL } else { RowStyle::HOME },
     }
 }
 fn band_open_of(deck: bool) -> f32 { super::band_open_of(deck, crate::registry::captions::policy()) }
@@ -1193,19 +1194,19 @@ fn rest_scroll(row: usize, rows: usize) -> f32 {
 fn shelf_top_settled(row: usize, focus_row: usize, open: f32) -> f32 {
     column(row + 1, false).top(row, Some(focus_row), open)
 }
-fn heading_top(col: &ShelfColumn<impl Fn(usize) -> HomeRowKind>, row: usize, focus_row: usize, scroll: f32) -> f32 {
+fn heading_top(col: &ShelfColumn<impl Fn(usize) -> HomeRowKind, impl Fn(usize) -> RowStyle>, row: usize, focus_row: usize, scroll: f32) -> f32 {
     let live = if row == focus_row {
-        ui_cards::heading_lift_max(col.style(row))
+        ui_cards::heading_lift_max(&col.style(row))
     } else {
         0.0
     };
-    let lift = ui_cards::heading_lift_of(col.style(row), live);
+    let lift = ui_cards::heading_lift_of(&col.style(row), live);
     heading_y(GRID_TOP_Y + col.top(row, Some(focus_row), band_open_of((col.kind_of)(focus_row) == HomeRowKind::Deck)) - scroll, lift)
 }
 /// The heading's place on the page without the focus pop's lift (a style's fixed rise stands in it): what the chrome's clearance rule
 /// judges it at (`draw_grid`).
-fn heading_place(col: &ShelfColumn<impl Fn(usize) -> HomeRowKind>, row: usize, focus_row: usize, scroll: f32) -> f32 {
-    let lift = ui_cards::heading_lift_of(col.style(row), 0.0);
+fn heading_place(col: &ShelfColumn<impl Fn(usize) -> HomeRowKind, impl Fn(usize) -> RowStyle>, row: usize, focus_row: usize, scroll: f32) -> f32 {
+    let lift = ui_cards::heading_lift_of(&col.style(row), 0.0);
     heading_y(GRID_TOP_Y + col.top(row, Some(focus_row), band_open_of((col.kind_of)(focus_row) == HomeRowKind::Deck)) - scroll, lift)
 }
 
@@ -1691,6 +1692,7 @@ fn down_from_the_first_shelf_chooses_the_next_shelf_not_the_folded_hero() {
         placeholders: false,
         link: None,
         title: String::new(),
+        style: RowStyle::HOME,
         cards: Vec::new(),
         deck: Vec::new(),
         stale: false,
@@ -8301,4 +8303,179 @@ fn recent_channels_row_draws_channel_plates_live_caption_and_places_at_bottom_by
     assert_eq!(label.title.as_deref(), Some(c"On now: Morning Show"));
     let expected_line = plx_ui::fmt::airing_line(plx_ui::fmt::Airing::Tile, 1_000, 4_600, wall).unwrap();
     assert_eq!(label.caption.as_ref().map(|s| s.to_str().unwrap()), Some(expected_line.as_str()));
+}
+
+/// Fork Nuvio: each account folder shape chooses its Home row geometry.
+#[test]
+fn collection_folder_tile_shape_selects_the_home_row_style() {
+    let card = |shape: &str| Arc::new(PmsMovie {
+        collection_folder: Some(plx_plex::plex::NuvioCollectionFolderWire {
+            tile_shape: shape.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert_eq!(collection_row_style(&[card("POSTER")]).unwrap().w, RowStyle::HOME.w);
+    assert_eq!(collection_row_style(&[card("SQUARE")]).unwrap().w, RowStyle::COLLECTION_SQUARE.w);
+    assert_eq!(collection_row_style(&[card("SQUARE")]).unwrap().h, RowStyle::COLLECTION_SQUARE.h);
+    assert_eq!(collection_row_style(&[card("LANDSCAPE")]).unwrap().h, RowStyle::COLLECTION_LANDSCAPE.h);
+    assert!(collection_row_style(&[Arc::new(PmsMovie::default())]).is_none());
+}
+
+/// Fork Nuvio: hideTitle suppresses the visual caption but keeps the accessible folder name.
+#[test]
+fn a_hidden_title_collection_folder_suppresses_its_caption_but_keeps_its_accessible_name() {
+    let _guard = plx_base::testlock::serial();
+    let mc: plx_plex::plex::MediaContainer = serde_json::from_value(serde_json::json!({
+        "Hub": [{
+            "type": "mixed",
+            "hubIdentifier": "collection_c1",
+            "title": "Favoritos",
+            "key": "/hubs/nuvio/collections/c1",
+            "size": 1,
+            "totalSize": 1,
+            "Metadata": [{
+                "ratingKey": "6000000002",
+                "type": "collection",
+                "title": "",
+                "guid": "collection:c1:f2",
+                "librarySectionID": 0,
+                "nuvioCollectionFolder": {
+                    "collectionId": "c1",
+                    "collectionTitle": "Favoritos",
+                    "folderId": "f2",
+                    "folderTitle": "Marvel",
+                    "cardId": "collection:c1:f2",
+                    "tileShape": "LANDSCAPE",
+                    "hideTitle": true,
+                    "focusGlowEnabled": false,
+                    "viewMode": "TABBED_GRID",
+                    "showAllTab": true,
+                    "focusGifEnabled": true
+                }
+            }]
+        }]
+    })).unwrap();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_hubs_response_for_test(&mut state, &adapter, &mc);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let s = screen(snapshot.view());
+    let cards = s.cards_with(&cx(snapshot.view(), None), snapshot.view(), 0);
+    let label = CardSource::<TestHost>::label(&cards, 0);
+    assert!(label.title.is_none() && label.caption.is_none(), "hideTitle draws no caption");
+    assert_eq!(
+        CardSource::<TestHost>::a11y_title(&cards, 0).as_deref(),
+        Some("Marvel"),
+        "the folder name stays available to accessibility",
+    );
+    assert_eq!(s.rows[0].style.h, RowStyle::COLLECTION_LANDSCAPE.h);
+}
+
+/// Fork Nuvio: a visible collection-folder card captions the folder over its collection title,
+/// not over the synthetic row's member count.
+#[test]
+fn a_collection_folder_caption_names_the_folder_and_its_collection() {
+    let _guard = plx_base::testlock::serial();
+    let mc: plx_plex::plex::MediaContainer = serde_json::from_value(serde_json::json!({
+        "Hub": [{
+            "type": "mixed",
+            "hubIdentifier": "collection_c1",
+            "title": "Favoritos",
+            "key": "/hubs/nuvio/collections/c1",
+            "size": 1,
+            "totalSize": 1,
+            "Metadata": [{
+                "ratingKey": "6000000003",
+                "type": "collection",
+                "title": "Marvel",
+                "guid": "collection:c1:f3",
+                "librarySectionID": 0,
+                "nuvioCollectionFolder": {
+                    "collectionId": "c1",
+                    "collectionTitle": "Favoritos",
+                    "folderId": "f3",
+                    "folderTitle": "Marvel",
+                    "cardId": "collection:c1:f3",
+                    "tileShape": "POSTER",
+                    "hideTitle": false,
+                    "focusGlowEnabled": true,
+                    "viewMode": "TABBED_GRID",
+                    "showAllTab": true,
+                    "focusGifEnabled": true
+                }
+            }]
+        }]
+    })).unwrap();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_hubs_response_for_test(&mut state, &adapter, &mc);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let mut s = screen(snapshot.view());
+    s.caption_policy = plx_ui::caption_policy::CaptionPolicy::same(
+        true,
+        plx_ui::caption_policy::DetailParts::MOVIE_DEFAULT,
+    );
+    let cards = s.cards_with(&cx(snapshot.view(), None), snapshot.view(), 0);
+    let label = CardSource::<TestHost>::label(&cards, 0);
+    assert_eq!(label.title.as_ref().and_then(|t| t.to_str().ok()), Some("Marvel"));
+    assert_eq!(label.caption.as_ref().and_then(|t| t.to_str().ok()), Some("Favoritos"));
+}
+
+/// Fork Nuvio: a Home collection folder card routes to the folder page, carrying its stable ids,
+/// and never asks the ordinary Detail/Play path for its synthetic card key.
+#[test]
+fn ok_on_a_nuvio_collection_folder_opens_its_folder_page_not_detail() {
+    let _guard = plx_base::testlock::serial();
+    let mc: plx_plex::plex::MediaContainer = serde_json::from_value(serde_json::json!({
+        "Hub": [{
+            "type": "mixed",
+            "hubIdentifier": "collection_c1",
+            "title": "Favoritos",
+            "key": "/hubs/nuvio/collections/c1",
+            "size": 1,
+            "totalSize": 1,
+            "Metadata": [{
+                "ratingKey": "6000000001",
+                "type": "collection",
+                "title": "Marvel",
+                "guid": "collection:c1:f1",
+                "librarySectionID": 0,
+                "nuvioCollectionFolder": {
+                    "collectionId": "c1",
+                    "collectionTitle": "Favoritos",
+                    "folderId": "f1",
+                    "folderTitle": "Marvel",
+                    "cardId": "collection:c1:f1",
+                    "tileShape": "SQUARE",
+                    "hideTitle": false,
+                    "focusGlowEnabled": true,
+                    "viewMode": "TABBED_GRID",
+                    "showAllTab": true,
+                    "focusGifEnabled": true
+                }
+            }]
+        }]
+    })).unwrap();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_hubs_response_for_test(&mut state, &adapter, &mc);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let mut s = screen(snapshot.view());
+    let card = FocusKey { entry: s.entry, elem: s.rows[0].elems[0] };
+    let (_, out, _) = step(
+        &mut s,
+        snapshot.view(),
+        Some(card),
+        &ScreenEvent::PressCommit(plx_machine::machine::PressId(1)),
+    );
+    let pushed: Vec<_> = out.iter().filter_map(|stamped| match &stamped.fx {
+        Fx::App(AppFx::Content(ContentReq::Push(arg))) => Some(arg.clone()),
+        _ => None,
+    }).collect();
+    assert_eq!(pushed.len(), 1);
+    assert!(matches!(&pushed[0], ContentArg::NuvioCollectionFolder { collection_id, folder_id }
+        if collection_id == "c1" && folder_id == "f1"), "{pushed:?}");
+    assert!(!has_home(&out, |r| matches!(r, HomeReq::Detail { .. } | HomeReq::Play { .. })),
+        "the folder card is a door, not a title");
 }

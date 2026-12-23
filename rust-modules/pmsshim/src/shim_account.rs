@@ -19,7 +19,7 @@ use crate::shim_http::{Request, Response};
 use crate::shim_profiles;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -189,6 +189,9 @@ pub struct Account {
     /// synthetic boots have no account. They start signed out, and the routes
     /// that would write account state (sign-out, sign-in) refuse instead.
     synthetic: bool,
+    /// The shim's Home content generation, shared after construction so a landed collections pull
+    /// can ask Home to re-read its shelves. `None` in account-only unit tests.
+    content_gen: std::sync::OnceLock<Arc<AtomicU64>>,
 }
 
 /// A durable row stays paintable this long before a reader asks the account again. Same contract as
@@ -367,6 +370,7 @@ impl Account {
             token: token.to_string(),
             origin: Mutex::new(String::new()),
             synthetic,
+            content_gen: std::sync::OnceLock::new(),
         }
     }
 
@@ -417,6 +421,75 @@ impl Account {
 
     pub fn signed_in(&self) -> bool {
         self.session.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Share the shim's Home generation with the account workers (one caller: `Shim::new`).
+    pub fn share_content_generation(&self, generation: Arc<AtomicU64>) {
+        let _ = self.content_gen.set(generation);
+    }
+
+    /// The durable account collections for one profile, read from the one redb. A missing row is
+    /// the profile's empty state, never profile 1's data.
+    /// Account-owned collection mirrors cannot be attributed to a slot when the account itself
+    /// changes, so a different-account sign-in drops every slot before the new account's pull.
+    fn clear_collections_on_account_change(&self) {
+        if let Some(store) = self.store.as_deref() {
+            if let Err(error) = plx_nuvio_store::collections::clear_all_from(store) {
+                plx_stremio::nuvio::log_account_event(&format!(
+                    "nuvio: account collections clear skipped ({error})"
+                ));
+            }
+        }
+    }
+
+    pub fn collections_for_profile(&self, profile_id: u32) -> Vec<plx_stremio::nuvio_collections::NuvioCollection> {
+        if profile_id == 0 {
+            return Vec::new();
+        }
+        self.store
+            .as_deref()
+            .and_then(|store| plx_nuvio_store::collections::load_from(store, &profile_id.to_string()))
+            .map(|bytes| plx_stremio::nuvio_collections::parse_stored(&bytes))
+            .unwrap_or_default()
+    }
+
+    /// Refresh the seated profile's durable account collections. The app can reuse its stored,
+    /// already-seated profile at boot without calling `/switch`, so `load_profile` (and its pull)
+    /// never runs in that path; the boot/account warm must fill the mirror explicitly. Runs
+    /// off-frame, keeps the generation guard so a concurrent sign-out or profile switch wins, and
+    /// bumps Home's content generation only when the mirror actually changed.
+    pub fn refresh_seated_collections(&self) -> bool {
+        if self.synthetic || !plx_stremio::nuvio::available() {
+            return false;
+        }
+        let Some(session) = self.fresh_session() else { return false };
+        let pid = self.active_index().to_string();
+        let library = Arc::clone(&self.library);
+        let generation = library.lock().unwrap_or_else(|e| e.into_inner()).generation;
+        let still_current = || {
+            library.lock().unwrap_or_else(|e| e.into_inner()).generation == generation
+        };
+        match plx_stremio::nuvio::refresh_collections_guarded(
+            &session,
+            &pid,
+            self.store.as_deref(),
+            still_current,
+        ) {
+            Ok(true) => {
+                if let Some(gen) = self.content_gen.get() {
+                    gen.fetch_add(1, Ordering::Relaxed);
+                }
+                plx_stremio::nuvio::log_account_event("nuvio: account collections pulled");
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                plx_stremio::nuvio::log_account_event(&format!(
+                    "nuvio: account collections pull skipped ({error})"
+                ));
+                false
+            }
+        }
     }
 
     /// A fresh account session for the fork-owned management routes. They run on shim workers,
@@ -556,11 +629,47 @@ impl Account {
                 if s.access_token != cur.access_token {
                     self.save(Some(&s));
                     *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+                    self.refresh_collections_after_token_refresh(s.clone());
                 }
                 Some(s)
             }
             Err(_) => Some(cur),
         }
+    }
+
+    /// A token refresh is a fresh account read without a profile-switch hold. Refresh the seated
+    /// profile's collections in the background with the new token; a failure keeps the mirror and
+    /// is covered by the pull backoff, exactly like the profile-load path.
+    fn refresh_collections_after_token_refresh(&self, session: plx_stremio::nuvio::Session) {
+        let Some(store) = self.store.clone() else { return };
+        let pid = self.active_index().to_string();
+        let content_gen = self.content_gen.get().cloned();
+        let library = Arc::clone(&self.library);
+        let generation = library.lock().unwrap_or_else(|e| e.into_inner()).generation;
+        let worker_guard = crate::shim_store::WorkerGuard::new(&self.workers);
+        let _ = plx_base::task::spawn("nuvio-collections-refresh", move || {
+            let _guard = worker_guard;
+            let still_current = || {
+                library.lock().unwrap_or_else(|e| e.into_inner()).generation == generation
+            };
+            match plx_stremio::nuvio::refresh_collections_guarded(
+                &session,
+                &pid,
+                Some(store.as_ref()),
+                still_current,
+            ) {
+                Ok(true) => {
+                    if let Some(gen) = content_gen {
+                        gen.fetch_add(1, Ordering::Relaxed);
+                    }
+                    plx_stremio::nuvio::log_account_event("nuvio: account collections refreshed after token refresh");
+                }
+                Ok(false) => {}
+                Err(error) => plx_stremio::nuvio::log_account_event(&format!(
+                    "nuvio: account collections refresh skipped ({error})"
+                )),
+            }
+        });
     }
 
     /// Expose sign-out as a checked shim operation. Clears the in-memory account,
@@ -589,7 +698,10 @@ impl Account {
             for index in 1..=plx_stremio::nuvio::MAX_PROFILES {
                 plx_nuvio_store::pins::remove(store, index)?;
             }
-            plx_stremio::nuvio::log_account_event("nuvio: TV PINs cleared on sign-out");
+            // Collections are account state keyed only by profile slot. The next account may
+            // occupy the same slot, so sign-out clears the table rather than leaving it orphaned.
+            plx_nuvio_store::collections::clear_all_from(store)?;
+            plx_stremio::nuvio::log_account_event("nuvio: TV PINs and collections cleared on sign-out");
         }
         // Signing out WIPES the install's preferences with the session: the next sign-in pulls the
         // account's own settings, and local leftovers would only disagree with them. With no
@@ -955,6 +1067,15 @@ impl Account {
         // A QR approval proves the account owner is present. Only then does a pending
         // forgot-PIN reset clear the verifier — scanning an unrelated QR cannot do it.
         let approved_same_account = seated_user.is_none_or(|old| old == session.user_id);
+        // A QR approval for a DIFFERENT Nuvio account replaces the seat without going through
+        // sign-out, and an approval from a signed-out seat starts with no owner at all. Clear the
+        // account-owned collections mirror before the new profile pull so the incoming account can
+        // never paint the outgoing account's folders while its pull is in flight (the pull itself
+        // is a full replace once it lands). `approved_same_account` stays untouched for the PIN
+        // reset below: a signed-out approval is the legitimate forgot-PIN recovery path.
+        if !approved_same_account || seated_user.is_none() {
+            self.clear_collections_on_account_change();
+        }
         if let Some((index, armed_at)) = self.pin_reset.lock().unwrap_or_else(|e| e.into_inner()).take() {
             if crate::shim_store::now_secs() - armed_at > PIN_RESET_TTL_SECS {
                 // An arm left over from an abandoned QR flow must not silently eat a PIN set
@@ -1258,7 +1379,8 @@ impl Account {
         // `shim_core` start_on fallback pattern): the generation above has already been
         // armed, so silently dropping the worker would leave this load unresolved until
         // some later route happened to re-trigger it.
-        let (spawn_session, spawn_profile, spawn_library, spawn_prefs, spawn_write_lock, spawn_store, spawn_sink, spawn_watch_sink, spawn_hold_arm) = (
+        let content_gen = self.content_gen.get().cloned();
+        let (spawn_session, spawn_profile, spawn_library, spawn_prefs, spawn_write_lock, spawn_store, spawn_sink, spawn_watch_sink, spawn_hold_arm, spawn_content_gen) = (
             session.clone(),
             profile.clone(),
             Arc::clone(&library),
@@ -1268,6 +1390,7 @@ impl Account {
             Arc::clone(&sink),
             watch_sink.clone(),
             hold_arm.clone(),
+            content_gen.clone(),
         );
         let worker_guard = crate::shim_store::WorkerGuard::new(&self.workers);
         let spawned = std::thread::Builder::new().name("pmsshim-profile".into()).spawn(move || {
@@ -1275,6 +1398,7 @@ impl Account {
             run_profile_load(
                 spawn_session, spawn_profile, previous, generation, explicit,
                 spawn_library, spawn_prefs, spawn_write_lock, spawn_store, spawn_sink, spawn_watch_sink, spawn_hold_arm,
+                spawn_content_gen,
             );
         });
         if let Err(e) = spawned {
@@ -1284,6 +1408,7 @@ impl Account {
             run_profile_load(
                 session, profile, previous, generation, explicit,
                 library, prefs, write_lock, self.store.clone(), sink, watch_sink, hold_arm,
+                content_gen,
             );
         }
     }
@@ -1335,6 +1460,7 @@ fn run_profile_load(
     sink: AddonSink,
     watch_sink: Option<WatchSink>,
     hold_arm: Option<HoldArm>,
+    content_gen: Option<Arc<AtomicU64>>,
 ) {
     if library.lock().unwrap_or_else(|e| e.into_inner()).generation != generation { return; }
     let pid = profile.clone().or_else(|| plx_stremio::nuvio::profiles(&session).ok().and_then(|p| p.first().map(|p| p.id.clone()))).unwrap_or_else(|| "1".into());
@@ -1346,6 +1472,27 @@ fn run_profile_load(
     let incoming = sync_settings_in(&session, index, switching, &prefs);
     if !seat_loaded_prefs(&session, &pid, generation, incoming, &library, &prefs, &write_lock, store.as_deref()) {
         return;
+    }
+    // Pull the profile's collections before the addon install/watch pull releases the Home hold.
+    // The write is profile-scoped and a failed pull leaves the existing mirror untouched. The
+    // generation guard keeps a pull that finishes after a sign-out or a newer switch from writing
+    // a stale mirror.
+    let still_current = || library.lock().unwrap_or_else(|e| e.into_inner()).generation == generation;
+    match plx_stremio::nuvio::refresh_collections_guarded(&session, &pid, store.as_deref(), still_current) {
+        Ok(true) => {
+            if library.lock().unwrap_or_else(|e| e.into_inner()).generation == generation {
+                if let Some(gen) = &content_gen {
+                    gen.fetch_add(1, Ordering::Relaxed);
+                }
+                plx_stremio::nuvio::log_account_event("nuvio: account collections pulled");
+            }
+        }
+        Ok(false) => {}
+        Err(error) => {
+            plx_stremio::nuvio::log_account_event(&format!(
+                "nuvio: account collections pull skipped ({error})"
+            ));
+        }
     }
     activate_loaded_profile(
         store.as_deref(), &library, generation, index, explicit, &prefs, &sink, watch_sink, hold_arm,
@@ -1881,6 +2028,20 @@ mod tests {
             *calls.lock().unwrap_or_else(|e| e.into_inner()), vec![3],
             "a repeated poll of an approved PIN must not fire the gate again"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_different_account_sign_in_clears_the_previous_accounts_collections() {
+        let _serial = serial();
+        let store = test_store();
+        plx_nuvio_store::collections::save_to(&store, "1", br#"{"collections":[{"id":"old"}]}"#).unwrap();
+        plx_nuvio_store::collections::save_to(&store, "2", br#"{"collections":[{"id":"old-two"}]}"#).unwrap();
+        let dir = temp_dir();
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
+        account.clear_collections_on_account_change();
+        assert!(plx_nuvio_store::collections::load_from(&store, "1").is_none());
+        assert!(plx_nuvio_store::collections::load_from(&store, "2").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

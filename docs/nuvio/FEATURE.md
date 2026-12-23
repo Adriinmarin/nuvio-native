@@ -155,6 +155,33 @@ decode — are named in the last section and are not counted as fork additions.
   identity check resolves. Rating source and audio defaults are per profile, and Settings > Audio &
   subtitles reads the seated profile's own values.
 
+### Account collections (read-only)
+
+- Nuvio account collections are pulled from `sync_pull_collections` for the seated profile on
+  boot/sign-in, profile switch and token refresh. The sync is pull-only full replace: Native
+  never pushes, creates, edits or deletes collections, and editing stays on the Nuvio web app.
+  A failed pull respects a backoff and never clears the existing local mirror.
+- Each profile's complete canonical JSON payload lives in the one `nuvio.redb` under
+  `collections:<profile_id>` (table `NUVIO_COLLECTIONS`). Profiles never inherit profile 1;
+  sign-out, a different-account sign-in and profile deletion remove the affected mirror.
+- Home shows one shelf per collection with its folders as cards, pinned collections first.
+  Folder cards carry stable `collection:<collectionId>:<folderId>` identities and honour
+  `tileShape`, `hideTitle`, `focusGlowEnabled`, `coverEmoji`, cover/backdrop art and
+  `titleLogoUrl`.
+- Opening a folder shows its sources as tabs (or, for `ROWS` / `FOLLOW_LAYOUT`, as one shelf per
+  source under the folder hero) and loads each source on demand with pagination. A single-source
+  folder loads directly with no tab strip, and `showAllTab` controls the synthetic All tab.
+  `pinToTop`, `viewMode`, `tileShape`, `hideTitle`, `focusGlowEnabled`, `coverEmoji`,
+  `heroBackdropUrl` and `titleLogoUrl` are applied visually; `heroVideoUrl` and focus GIFs are
+  preserved in the account mirror for parity but are not autoplayed by this screen.
+- Folder sources resolve through the installed addon catalog (`addonId` / `addonBaseUrl` plus
+  `catalogId` + type), the existing TMDB client, or the read-only Trakt client. A source that is
+  missing or unconfigured degrades to an inline notice instead of failing the folder. Items open
+  the normal Detail route and keep the app's usual watch state, streams and playback path.
+- The synthetic `All` tab round-robins the first page of every source; its pagination advances
+  by the smallest still-open source cursor so sources with different page sizes (TMDB's fixed 20,
+  Trakt's requested limit, addon `pageSize`) never skip one another.
+
 ## Settings and UI polish
 
 - Settings > Addons and Settings > Playback are fork-owned pages; inert upstream playback rows are

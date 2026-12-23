@@ -57,7 +57,7 @@ pub struct DeckArt<'a> {
 /// to take the row, which is what keeps `ui` free of the Plex types. Every field is the row's own
 /// fact copied across, never a decision: the resume rule, the composite-thumb test and the kind
 /// mapping stay with the layer that owns them, and arrive here already answered.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct TileFacts<'a> {
     /// The identity of the row these facts were read from (its address, in practice). Opaque to
     /// the library: two tiles drawn from one row share it, which is what `card_motion` keys a
@@ -118,6 +118,51 @@ pub struct TileFacts<'a> {
     /// `widgets::still_key`'s chain exactly, so a surface that did not opt in draws what it did
     /// before. An opted-in card whose keys are both empty is still `Some`.
     pub deck: Option<DeckArt<'a>>,
+    /// Fork Nuvio: whether this card draws the shared focused glow/shadow. `true` for every
+    /// ordinary title; a Nuvio account collection folder honours its collection's
+    /// `focusGlowEnabled` setting while still popping with focus.
+    pub focus_glow: bool,
+    /// Fork Nuvio: a folder's emoji face when it has no artwork of its own (`coverEmoji`). `None`
+    /// on every other card, and never used while `thumb` names a picture.
+    pub cover_emoji: Option<&'a str>,
+}
+
+// Fork Nuvio: the manual default keeps `focus_glow` true for every existing surface while the
+// account-folder fields are absent.
+impl Default for TileFacts<'_> {
+    fn default() -> Self {
+        Self {
+            owner: 0,
+            src: 0,
+            kind: TileKind::Movie,
+            title: "",
+            show_title: "",
+            thumb: "",
+            still: "",
+            art: "",
+            year: 0,
+            season_index: 0,
+            ep_index: 0,
+            child_count: 0,
+            resume: None,
+            watched: false,
+            unwatched: false,
+            composite_thumb: false,
+            blur: None,
+            subtype: None,
+            smart: false,
+            genre: None,
+            video_resolution: None,
+            hdr: false,
+            audience_rating: None,
+            leaf_count: None,
+            viewed_leaf_count: None,
+            added_at: None,
+            deck: None,
+            focus_glow: true,
+            cover_emoji: None,
+        }
+    }
 }
 
 impl Tile for TileFacts<'_> {

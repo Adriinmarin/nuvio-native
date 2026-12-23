@@ -32,6 +32,7 @@ pub mod filmography;
 pub mod home;
 pub mod item_menu;
 pub mod library;
+pub mod nuvio_collection;
 pub mod search;
 pub mod family;
 pub mod legal;

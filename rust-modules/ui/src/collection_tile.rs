@@ -457,6 +457,24 @@ pub fn draw(p: Painter, rest: Rect, r: Rect, rad: f32, name: &str) {
     });
 }
 
+/// Fork Nuvio: draw a folder's emoji face at `r` (the popped rect) when it has no cover artwork. `rest` is
+/// the resting rect the emoji is laid out on and then grown with the card, matching the neutral
+/// collection tile's focus pop. The caller has already decided no `thumb` is present.
+pub fn draw_emoji(p: Painter, rest: Rect, r: Rect, rad: f32, emoji: &str) {
+    // placeholder-exempt: absence, a folder with no cover and an emoji face; nothing will arrive
+    p.rrect_sheened(r, rad, theme::CARD_ABSENT);
+    let Ok(text) = CString::new(emoji.trim()) else { return };
+    if text.as_bytes().is_empty() {
+        return;
+    }
+    grown(p, rest, r, |p| {
+        Label::new(text.as_ptr(), theme::size::HERO, theme::TEXT_PRIMARY)
+            .h(HAlign::Center)
+            .v(VAlign::Middle)
+            .draw(p, rest);
+    });
+}
+
 // ── The name on a baked fan: G1's `.art b`, set by [`fit_name`] and centred under the fan.
 
 /// `text-shadow: 0 2px …` — the drop's offset, in mock px.

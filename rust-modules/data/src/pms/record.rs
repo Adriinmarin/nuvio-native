@@ -109,6 +109,8 @@ mod tests {
             rating: "TV-14".into(), dur_ns: i64::MAX, part: "/part".into(), thumb: "/poster".into(),
             still: "/still".into(), art: "/art".into(), summary: "Summary".into(), rk: "17".into(),
             logo: Some("/library/metadata/10/clearLogo/1700000000".into()),
+            // Fork Nuvio: the fixture supplies the additive account-folder field.
+            collection_folder: None,
             vcodec: "hevc".into(), acodec: "aac".into(),
             blur: [[-0.0, f32::from_bits(0x7fc01234), f32::INFINITY]; 4], has_blur: true,
             kind: 3, resume_ms: 12345, show_rk: "10".into(), season_index: 2,

@@ -447,6 +447,8 @@ impl Stores {
                 ContentArg::Collection(_) => add(self.collection.held_keys(page)),
                 // A title no server holds: no card of its own to owe a read-back.
                 ContentArg::Catalog { .. } => {}
+                // Fork Nuvio: a collection folder owns no view-state rows; its cards are resolved on demand.
+                ContentArg::NuvioCollectionFolder { .. } => {}
             }
         }
         Held { cards, details }

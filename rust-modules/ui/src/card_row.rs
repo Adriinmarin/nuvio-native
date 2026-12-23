@@ -164,6 +164,23 @@ impl RowStyle {
         under_tile: 0.0,
         fit: ArtFit::Cover,
     };
+    /// Fork Nuvio: **a Nuvio account-collection shelf of SQUARE folder cards**. The original Home gives a
+    /// square collection folder the poster height as its side (`--home-poster-height`), so the
+    /// tile is 375×375 here instead of the 250×375 poster. Motion, pop, glow and radius stay
+    /// HOME's; only the cell's aspect changes.
+    pub const COLLECTION_SQUARE: RowStyle = RowStyle {
+        w: CARD_H,
+        h: CARD_H,
+        ..RowStyle::HOME
+    };
+    /// Fork Nuvio: **a Nuvio account-collection shelf of LANDSCAPE folder cards**. The original Home gives a
+    /// landscape collection folder 1.5× the poster width at 16:9 (`375×211` here). Motion, pop,
+    /// glow and radius stay HOME's.
+    pub const COLLECTION_LANDSCAPE: RowStyle = RowStyle {
+        w: CARD_H,
+        h: CARD_H * 0.5625,
+        ..RowStyle::HOME
+    };
     /// **A shelf of Live TV channel plates** (the handoff's Recent channels, and the Channels shelf): 250 x 140 on HOME's pitch, so a
     /// column of plates stands over a column of posters and Down lands straight below. Motion, pop, glow and
     /// radius are HOME's; only the height differs.

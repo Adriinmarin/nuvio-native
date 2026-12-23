@@ -817,6 +817,92 @@ impl AddonSet {
         catalog_from_url(&url, http::ADDON, &cat.decl.type_)
     }
 
+    /// Resolve one dynamic Nuvio collection addon source: find the installed addon by id or base
+    /// URL, then its catalog by `catalogId` + `type`, and fetch one page. The source's own addon id
+    /// and the catalog id are both tolerated when the addon row was renamed or the catalog id
+    /// carries an extra suffix (`id,extra`). When the named addon is absent, another installed
+    /// addon exposing the same catalog id + type is used, as the original client does; if no
+    /// installed addon has the catalog the request degrades with `NoAddon`, and the caller shows an
+    /// unavailable tab instead of failing the folder.
+    pub fn catalog_for_source(
+        &self,
+        source: &crate::nuvio_collections::NuvioAddonSource,
+        skip: u32,
+    ) -> Result<crate::nuvio_collections::NuvioSourcePage> {
+        let source_type = source.type_.trim();
+        let catalog_id = source.catalog_id.trim();
+        let base_id = catalog_id.split(',').next().unwrap_or(catalog_id).trim();
+        if source_type.is_empty() || catalog_id.is_empty() {
+            return Err(Error::Parse("addon source has no type or catalog id".into()));
+        }
+        let canonical_base = source
+            .addon_base_url
+            .as_deref()
+            .map(canonicalize_url)
+            .unwrap_or_default();
+        let matches_addon = |addon: &Addon| {
+            if addon.disabled {
+                return false;
+            }
+            (!source.addon_id.trim().is_empty() && addon.manifest.id == source.addon_id.trim())
+                || (!canonical_base.is_empty() && url_key(&addon.transport_url) == url_key(&canonical_base))
+        };
+        let find_catalog = |addon: &Addon| -> Option<CatalogDecl> {
+            let matches = |decl: &CatalogDecl, id: &str| {
+                decl.id.eq_ignore_ascii_case(id)
+                    && (decl.type_.eq_ignore_ascii_case(source_type)
+                        || (source_type == "series" && decl.type_.eq_ignore_ascii_case("show")))
+            };
+            addon
+                .manifest
+                .catalogs
+                .iter()
+                .find(|decl| matches(decl, catalog_id))
+                .or_else(|| {
+                    (!base_id.is_empty() && base_id != catalog_id)
+                        .then(|| addon.manifest.catalogs.iter().find(|decl| matches(decl, base_id)))
+                        .flatten()
+                })
+                .cloned()
+        };
+        let picked = self
+            .addons
+            .iter()
+            .enumerate()
+            .filter(|(_, addon)| matches_addon(addon))
+            .find_map(|(index, addon)| find_catalog(addon).map(|decl| (index, decl)))
+            .or_else(|| {
+                self.addons
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, addon)| !addon.disabled)
+                    .find_map(|(index, addon)| find_catalog(addon).map(|decl| (index, decl)))
+            })
+            .ok_or(Error::NoAddon)?;
+        let (index, decl) = picked;
+        let supports_skip = decl.supports_extra("skip");
+        if skip > 0 && !supports_skip {
+            return Ok(crate::nuvio_collections::NuvioSourcePage {
+                items: Vec::new(),
+                has_more: false,
+                next_skip: skip,
+            });
+        }
+        let cat = CatalogRef { addon: index, decl: decl.clone() };
+        let mut extras: Vec<(&str, String)> = Vec::new();
+        if let Some(genre) = source.genre.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+            extras.push(("genre", genre.to_string()));
+        }
+        let items = self.catalog_with(&cat, &extras, skip)?;
+        let next_skip = skip.saturating_add(items.len() as u32);
+        // A catalog that does not declare `skip` cannot be paged: asking again would return the
+        // same first page forever. A skip-capable catalog keeps paging while it returns rows;
+        // some addons return fewer than their declared pageSize on a page that is not the last,
+        // and an empty page is the only proof there is nothing more.
+        let has_more = catalog_page_has_more(supports_skip, items.len());
+        Ok(crate::nuvio_collections::NuvioSourcePage { items, has_more, next_skip })
+    }
+
     /// Search every search-capable catalog in parallel; results in catalog order.
     pub fn search(&self, query: &str) -> Vec<(CatalogRef, Vec<MetaPreview>)> {
         self.search_within(query, Duration::from_secs(15))
@@ -1048,6 +1134,13 @@ impl AddonSet {
             crate::model::Fetch::with_fault(rows, answered, asked)
         }
     }
+}
+
+/// Whether a fetched addon catalog page promises another one. Only a catalog that advertises the
+/// `skip` extra can page, and only a non-empty answer proves rows remain (the original client's
+/// `supportsSkip && rawItemCount > 0`, which tolerates addons returning short pages).
+fn catalog_page_has_more(supports_skip: bool, returned: usize) -> bool {
+    supports_skip && returned > 0
 }
 
 fn catalog_from_url(url: &str, t: plx_net::net::Timeouts, type_: &str) -> Result<Vec<MetaPreview>> {
@@ -1316,6 +1409,37 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(person.moviedb_id, None, "a person link is not a title id");
+    }
+
+    #[test]
+    fn a_catalog_without_skip_does_not_claim_another_page() {
+        let mut addon = Addon::default();
+        addon.manifest.id = "com.example.no-skip".into();
+        addon.manifest.catalogs = vec![CatalogDecl {
+            type_: "movie".into(),
+            id: "top".into(),
+            ..Default::default()
+        }];
+        let set = AddonSet { addons: vec![addon] };
+        let source = crate::nuvio_collections::NuvioAddonSource {
+            addon_id: "com.example.no-skip".into(),
+            type_: "movie".into(),
+            catalog_id: "top".into(),
+            ..Default::default()
+        };
+        let page = set.catalog_for_source(&source, 1).unwrap();
+        assert!(page.items.is_empty(), "a skipped request is refused before any HTTP");
+        assert!(!page.has_more, "no skip support means no further page");
+    }
+
+    #[test]
+    fn a_skip_capable_catalog_pages_until_an_empty_answer() {
+        assert!(!catalog_page_has_more(false, 100), "no skip extra means no next page");
+        assert!(!catalog_page_has_more(true, 0), "an empty page is the end");
+        assert!(
+            catalog_page_has_more(true, 5),
+            "a short page can still be followed by more rows",
+        );
     }
 
     #[test]

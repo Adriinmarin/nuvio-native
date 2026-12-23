@@ -5369,6 +5369,7 @@ impl Shim {
                 crate::shim_account::Account::new(store.clone(), dir.as_deref(), &cfg_token)
             },
         };
+        shim.account.share_content_generation(Arc::clone(&shim.content_gen));
         shim
     }
 
@@ -8272,6 +8273,238 @@ impl Shim {
             o.remove("lastViewedAt");
         }
         self.watch_fields(row, rk);
+    }
+
+    /// The active profile's durable Nuvio account collections. Empty when the profile has none;
+    /// there is deliberately no fallback to profile 1. During a profile-switch hold the account
+    /// worker has not reseated `active_index` yet, so read the hold's target slot: Home must never
+    /// paint the outgoing viewer's collections while the incoming profile's catalogs are landing.
+    fn nuvio_collections(&self) -> Vec<plx_stremio::nuvio_collections::NuvioCollection> {
+        let hold = self.hold_snapshot();
+        let profile = if hold.in_flight && hold.profile != 0 {
+            hold.profile
+        } else {
+            self.account.active_index()
+        };
+        self.account.collections_for_profile(profile)
+    }
+
+    /// Stable numeric ratingKey for a Nuvio folder card. Home routes the card by its wire object,
+    /// never by this number; the number exists only so the shared card/focus tables have a key.
+    /// The 6B base is outside every real/TMDB/trailer synthetic range.
+    fn nuvio_folder_card_key(collection_id: &str, folder_id: &str) -> RatingKey {
+        let id = crate::shim_nuvio_collections::card_id(collection_id, folder_id);
+        RatingKey(6_000_000_000i64 + (fnv1a(&id) % 900_000_000) as i64)
+    }
+
+    fn nuvio_folder_card_row(
+        &self,
+        collection: &plx_stremio::nuvio_collections::NuvioCollection,
+        folder: &plx_stremio::nuvio_collections::NuvioCollectionFolder,
+    ) -> Value {
+        let rk = Self::nuvio_folder_card_key(&collection.id, &folder.id);
+        crate::shim_nuvio_collections::folder_card_json(collection, folder, rk.0)
+    }
+
+    /// One Home hub per collection, folders as their metadata cards. Built only from the durable
+    /// mirror — opening Home triggers no account/addon/TMDB/Trakt fetch.
+    fn nuvio_collection_hubs(&self) -> Vec<Value> {
+        let collections = self.nuvio_collections();
+        crate::shim_nuvio_collections::collection_hubs(&collections, |collection, folder| {
+            self.nuvio_folder_card_row(collection, folder)
+        })
+    }
+
+    /// `GET /hubs/nuvio/collections/{collection_id}`: one PMS window of a collection hub's folder
+    /// cards. Home embeds the first page of every collection, but the app treats any `/hubs/...`
+    /// key as pageable and asks for more when a collection has many folders; answering the same
+    /// `Metadata` + `totalSize` + `offset` shape the catalog hubs use keeps that row scrolling
+    /// without a 404 and lets folders past the embedded window reach the screen.
+    fn nuvio_collection_hub_page(&self, req: &Request, collection_id: &str) -> Response {
+        let collections = self.nuvio_collections();
+        let Some(collection) = collections.iter().find(|c| c.id == collection_id) else {
+            return Response::json(&container(json!({
+                "Metadata": [], "totalSize": 0, "offset": 0,
+            })));
+        };
+        let (start, size) = page_params(req);
+        let size = size.unwrap_or(50).clamp(1, 200);
+        let total = collection.folders.len();
+        let rows: Vec<Value> = collection
+            .folders
+            .iter()
+            .skip(start)
+            .take(size)
+            .map(|folder| self.nuvio_folder_card_row(collection, folder))
+            .collect();
+        Response::json(&container(json!({
+            "Metadata": rows, "totalSize": total, "offset": start,
+        })))
+    }
+
+    /// Resolve one folder source page. Addon paging is served by the live `AddonBackend`; TMDB and
+    /// Trakt go through the existing fork clients. A missing provider configuration is a normal
+    /// error the endpoint turns into an unavailable-tab notice, never a fatal Home failure.
+    fn nuvio_source_page(
+        &self,
+        source: &plx_stremio::nuvio_collections::NuvioCollectionSource,
+        skip: u32,
+        limit: u32,
+    ) -> plx_stremio::model::Result<plx_stremio::nuvio_collections::NuvioSourcePage> {
+        crate::shim_nuvio_collections::resolve_page_with(
+            source,
+            skip,
+            limit,
+            |addon, skip, limit| {
+                self.backend
+                    .nuvio_collection_catalog(addon, skip, limit)
+                    .unwrap_or(Err(plx_stremio::model::Error::NoAddon))
+            },
+            plx_stremio::nuvio_collections::resolve_tmdb_source,
+            plx_stremio::nuvio_collections::resolve_trakt_source,
+        )
+    }
+
+    /// Build one folder-item `Metadata` row, routing TMDB/tmdb-identified Trakt items through the
+    /// synthetic TMDB detail key space so opening Detail reuses the normal path. Addon items keep
+    /// their real key-table identity.
+    fn nuvio_source_row(
+        &self,
+        source: &plx_stremio::nuvio_collections::NuvioCollectionSource,
+        item: &MetaPreview,
+    ) -> Value {
+        let provider = source.provider();
+        let tmdb_id = item
+            .id
+            .trim()
+            .strip_prefix("tmdb:")
+            .or_else(|| item.id.trim().strip_prefix("TMDB:"))
+            .and_then(|id| id.parse::<u64>().ok())
+            .filter(|id| *id > 0);
+        let synthetic = provider == "tmdb" || (provider == "trakt" && tmdb_id.is_some());
+        if synthetic {
+            if let Some(id) = tmdb_id {
+                let base = if is_series(&item.type_) { 2_000_000_000u64 } else { 1_000_000_000u64 };
+                if base + id <= i64::MAX as u64 {
+                    let rk = RatingKey((base + id) as i64);
+                    let mut row = self.preview_row_card_at(item, rk, false);
+                    // Folder rows are not Home catalogue rows; keep them out of library pin gating.
+                    row["librarySectionID"] = json!(0);
+                    return row;
+                }
+            }
+        }
+        let mut row = self.preview_row_card(item, true);
+        row["librarySectionID"] = json!(0);
+        row
+    }
+
+    /// `GET /nuvio/collections/folder`: with no `source`, answers the header + source tabs. With
+    /// `source`, resolves that source page (`-1` = the round-robin All tab). The response is always
+    /// 200 for a valid folder, with an optional `error` notice for an unavailable source so the
+    /// screen can show a degraded tab instead of losing the folder.
+    fn nuvio_collection_folder_response(self: &Arc<Self>, req: &Request) -> Response {
+        let collection_id = req.q("collection_id").unwrap_or("").trim();
+        let folder_id = req.q("folder_id").unwrap_or("").trim();
+        if collection_id.is_empty() || folder_id.is_empty() {
+            return Response::json_status(400, &json!({"error": "collection_id and folder_id are required"}));
+        }
+        let collections = self.nuvio_collections();
+        let Some(collection) = collections.iter().find(|c| c.id == collection_id) else {
+            return Response::json_status(404, &json!({"error": "collection not found"}));
+        };
+        let Some(folder) = collection.folders.iter().find(|f| f.id == folder_id) else {
+            return Response::json_status(404, &json!({"error": "folder not found"}));
+        };
+        let tmdb_available = TmdbClient::from_env().is_some();
+        let trakt_available = plx_stremio::nuvio_collections::trakt_configured();
+        let Some(source_q) = req.q("source") else {
+            return Response::json(&crate::shim_nuvio_collections::folder_info_json(
+                collection, folder, tmdb_available, trakt_available,
+            ));
+        };
+        let Ok(source_index) = source_q.parse::<i32>() else {
+            return Response::json_status(400, &json!({"error": "invalid source index"}));
+        };
+        // The client sends the shared PMS window (`X-Plex-Container-Start/Size`); direct
+        // `skip`/`limit` query arguments remain accepted for the shim's HTTP tests and routes.
+        let (window_start, window_size) = page_params(req);
+        let skip = req
+            .q("skip")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or_else(|| u32::try_from(window_start).unwrap_or(0));
+        let limit = req
+            .q("limit")
+            .and_then(|v| v.parse::<u32>().ok())
+            .or_else(|| window_size.and_then(|v| u32::try_from(v).ok()))
+            .unwrap_or(24)
+            .clamp(1, 100);
+
+        if source_index == -1 {
+            let mut lists: Vec<Vec<Value>> = Vec::new();
+            let mut progress: Vec<(u32, bool)> = Vec::new();
+            for source in &folder.sources {
+                if let Ok(page) = self.nuvio_source_page(source, skip, limit) {
+                    progress.push((page.next_skip, page.has_more));
+                    if !page.items.is_empty() {
+                        lists.push(page.items.iter().map(|item| self.nuvio_source_row(source, item)).collect());
+                    }
+                }
+            }
+            let rows = crate::shim_nuvio_collections::round_robin_rows(&lists);
+            let (next_skip, has_more) =
+                crate::shim_nuvio_collections::all_tab_progress(skip, &progress);
+            return Response::json(&crate::shim_nuvio_collections::folder_page_json(
+                rows,
+                skip as usize,
+                next_skip as usize,
+                has_more,
+                None,
+            ));
+        }
+        let Some(source) = usize::try_from(source_index).ok().and_then(|i| folder.sources.get(i)) else {
+            return Response::json(&crate::shim_nuvio_collections::folder_page_json(
+                Vec::new(),
+                skip as usize,
+                skip as usize,
+                false,
+                Some("Source not found".into()),
+            ));
+        };
+        match self.nuvio_source_page(source, skip, limit) {
+            Ok(page) => {
+                let rows = page.items.iter().map(|item| self.nuvio_source_row(source, item)).collect();
+                Response::json(&crate::shim_nuvio_collections::folder_page_json(
+                    rows,
+                    skip as usize,
+                    page.next_skip as usize,
+                    page.has_more,
+                    None,
+                ))
+            }
+            Err(error) => {
+                let notice = match &error {
+                    plx_stremio::model::Error::NoAddon => {
+                        crate::shim_nuvio_collections::source_unavailable_notice(source.provider())
+                    }
+                    plx_stremio::model::Error::Parse(message)
+                        if message.starts_with("unsupported ")
+                            || message.starts_with("Unsupported ")
+                            || message.contains(" has no id") =>
+                    {
+                        message.clone()
+                    }
+                    _ => "Could not load source".into(),
+                };
+                Response::json(&crate::shim_nuvio_collections::folder_page_json(
+                    Vec::new(),
+                    skip as usize,
+                    skip as usize,
+                    false,
+                    Some(notice),
+                ))
+            }
+        }
     }
 
     fn preview_row(&self, p: &MetaPreview) -> Value {
@@ -12157,6 +12390,11 @@ impl Shim {
     }
 
     fn stamp_pms_rows(&self, value: &mut Value) {
+        if value.get("nuvioCollectionFolder").is_some_and(Value::is_object) {
+            // Collection folder cards are not key-table titles, so their cover/logo URLs stay
+            // absolute; _photo_ resolves absolute CDN URLs directly.
+            return;
+        }
         if let Some(rk) = value.get("ratingKey").and_then(Value::as_str).and_then(|rk| rk.parse::<RatingKey>().ok()) {
             self.speak_pms_art(value, rk);
         }
@@ -12679,6 +12917,17 @@ impl Shim {
                 // whenever they contend — this runs at boot and after every addon toggle.
                 plx_base::task::yield_to_frame_thread();
                 let _ = me.account.saved_library(false);
+                // The app may reuse its stored, already-seated profile without a `/switch`, so
+                // the profile-load pull never ran. Fetch the seated profile's account collections
+                // in parallel with the catalog warm; a slow addon must not delay the mirror and
+                // a real change bumps `content_gen` so Home re-reads once it lands.
+                let collections = Arc::clone(&me);
+                let _ = std::thread::Builder::new()
+                    .name("pmsshim-collections".into())
+                    .spawn(move || {
+                        let _guard = collections.worker_guard();
+                        let _ = collections.account.refresh_seated_collections();
+                    });
                 let list = me.catalog_list();
                 let _ = me.catalog_hubs(&list, |_| true, 12, true, Duration::from_secs(60), None, None);
                 // `/hubs` gives each catalog 4 s and leaves the late ones out of that answer.
@@ -12867,6 +13116,9 @@ impl Shim {
                         // mirror and the local watch rows would otherwise be inherited by
                         // the next occupant of the slot.
                         crate::shim_account::remove_durable_library(self.store(), &index.to_string());
+                        if let Some(store) = self.store() {
+                            let _ = plx_nuvio_store::collections::clear_to(store, &index.to_string());
+                        }
                         self.watch_sync.watch.purge_slot(index);
                         Response::json(&json!({"deleted": index}))
                     },
@@ -13312,17 +13564,51 @@ impl Shim {
                 let (start, size) = page_params(req);
                 let size = size.unwrap_or(usize::MAX).max(1);
                 let skip_cw = req.q("excludeContinueWatching") == Some("1");
+                // A hub-list window is a slice of the virtual list:
+                //   [Continue Watching?] + [account collections] + [addon catalogs]
+                // Continue Watching only exists at index 0 and is absent when excluded. The
+                // collections are local and already carry all their folders, so their slice is a
+                // plain range; the catalogs receive their own relative window. Computing each
+                // segment's intersection (rather than subtracting a fixed lead from every page)
+                // keeps later windows full and never skips a catalog when the cursor passes the
+                // collection block.
+                let lead = usize::from(!skip_cw);
+                let end = start.saturating_add(size);
                 let mut hubs = Vec::new();
-                if start == 0 && !skip_cw {
+                let cw_here = start == 0 && !skip_cw;
+                if cw_here {
                     hubs.push(self.continue_hub(count, None));
                 }
                 // Home rows come from the same numbered list `/hubs/nuvio/{i}` pages, filtered to
                 // the Home-eligible catalogs: a row's index must name the catalog it previewed.
                 let home = self.catalog_list();
                 let browse = self.all_catalogs();
-                let lead = usize::from(!skip_cw);
+                // Nuvio account collections are durable local rows (no network on Home). They
+                // sit after Continue Watching and before addon catalogs, pinned collections
+                // first; their folders are already embedded, so a window only slices them.
+                let collection_rows = self.nuvio_collection_hubs();
+                let collection_total = collection_rows.len();
+                let collection_at = lead;
+                let collection_end = collection_at.saturating_add(collection_total);
+                let col_from = start.max(collection_at);
+                let col_to = end.min(collection_end);
+                if col_from < col_to {
+                    let first = col_from - collection_at;
+                    hubs.extend(
+                        collection_rows[first..first + (col_to - col_from)]
+                            .iter()
+                            .cloned(),
+                    );
+                }
                 // Presentation order is the Home list's (the profile's catalogue
                 // preferences applied); the hub indices stay browse indices.
+                let catalog_at = collection_end;
+                let cat_from = start.max(catalog_at);
+                let (catalog_start, catalog_size) = if cat_from < end {
+                    (cat_from - catalog_at, end - cat_from)
+                } else {
+                    (0, 0)
+                };
                 let order: Vec<String> = home.iter().map(|c| c.key.clone()).collect();
                 let (rows, total) = self.catalog_hubs(
                     &browse,
@@ -13330,12 +13616,12 @@ impl Shim {
                     count,
                     true,
                     HUBS_BUDGET,
-                    Some((start.saturating_sub(lead), size.saturating_sub(hubs.len()))),
+                    Some((catalog_start, catalog_size)),
                     Some(&order),
                 );
                 hubs.extend(rows);
                 let mut body = json!({
-                    "Hub": hubs, "offset": start, "totalSize": total + lead,
+                    "Hub": hubs, "offset": start, "totalSize": total + lead + collection_total,
                 });
                 self.stamp_hubs_body(&mut body);
                 Response::json(&container(body))
@@ -13453,6 +13739,7 @@ impl Shim {
                 }
             }
             ("GET" | "POST", ["nuvio", "library"]) => self.saved_item(req),
+            (_, ["nuvio", "collections", "folder"]) => self.nuvio_collection_folder_response(req),
             // Expose checked sign-out; session sign-out in plx_session remains separate.
             ("POST", ["nuvio", "sign-out"]) => match self.account.sign_out() {
                 Ok(()) => Response::json(&json!({"ok": true})),
@@ -13466,6 +13753,8 @@ impl Shim {
             (_, ["nuvio", "profile-pin", "forgot"]) =>{
                 self.nuvio_profiles_route(req, &["nuvio", "profile-pin", "forgot"])}
             (_, ["nuvio", "profile-pin"]) =>{ self.nuvio_profiles_route(req, &["nuvio", "profile-pin"])}
+            (_, ["hubs", "nuvio", "collections", id]) =>
+                self.nuvio_collection_hub_page(req, id),
             (_, ["hubs", "nuvio", i]) => {
                 let (start, size) = page_params(req);
                 let cat = i
@@ -28737,5 +29026,417 @@ mod slice4_tests {
             .collect();
         assert_eq!(titles, vec!["Movie 0", "Show 0", "Movie 1", "Show 1", "Movie 2"]);
         assert_eq!(shim.handoff_state.cards.lock().unwrap().len(), 5, "only kept hits were built");
+    }
+}
+
+#[cfg(test)]
+mod nuvio_account_collection_tests {
+    use super::*;
+    use crate::shim_http::Request;
+    use plx_stremio::nuvio_collections::{
+        canonical_store_bytes, NuvioAddonSource, NuvioCollection, NuvioCollectionFolder,
+        NuvioCollectionSource, NuvioMediaType, NuvioTmdbSource, NuvioTileShape,
+        NuvioCollectionViewMode,
+    };
+
+    fn request(path: &str, query: &[(&str, &str)]) -> Request {
+        Request {
+            method: "GET".into(),
+            path: path.into(),
+            query: query.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn addon_source() -> NuvioCollectionSource {
+        NuvioCollectionSource::Addon(NuvioAddonSource {
+            addon_id: "missing.addon".into(),
+            addon_base_url: None,
+            addon_name: None,
+            type_: "movie".into(),
+            catalog_id: "top".into(),
+            catalog_name: Some("Top".into()),
+            title: "Movies".into(),
+            genre: None,
+        })
+    }
+
+    fn unknown_source() -> NuvioCollectionSource {
+        NuvioCollectionSource::Unknown { provider: "future".into(), title: "Future".into() }
+    }
+
+    fn folder(id: &str, title: &str, sources: Vec<NuvioCollectionSource>) -> NuvioCollectionFolder {
+        NuvioCollectionFolder {
+            id: id.into(),
+            title: title.into(),
+            cover_image_url: Some("https://img/folder.jpg".into()),
+            focus_gif_url: None,
+            focus_gif_enabled: true,
+            cover_emoji: None,
+            tile_shape: NuvioTileShape::Square,
+            hide_title: false,
+            sources,
+            hero_backdrop_url: Some("https://img/hero.jpg".into()),
+            hero_video_url: None,
+            title_logo_url: Some("https://img/logo.png".into()),
+        }
+    }
+
+    fn collection(id: &str, title: &str, pin: bool, folder: NuvioCollectionFolder) -> NuvioCollection {
+        NuvioCollection {
+            id: id.into(),
+            title: title.into(),
+            backdrop_image_url: Some("https://img/collection.jpg".into()),
+            pin_to_top: pin,
+            focus_glow_enabled: true,
+            view_mode: NuvioCollectionViewMode::TabbedGrid,
+            show_all_tab: true,
+            folders: vec![folder],
+        }
+    }
+
+    fn seed(store: &plx_nuvio_store::Store, profile: &str, collections: &[NuvioCollection]) {
+        let bytes = canonical_store_bytes(collections).unwrap();
+        plx_nuvio_store::collections::save_to(store, profile, &bytes).unwrap();
+    }
+
+    fn shim() -> (Arc<Shim>, Arc<plx_nuvio_store::Store>) {
+        let store = temp_test_store();
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config { store: Some(store.clone()), ..Default::default() },
+        ));
+        (shim, store)
+    }
+
+    #[test]
+    fn collections_are_profile_scoped_and_never_inherit_profile_one() {
+        let (shim, store) = shim();
+        seed(&store, "1", &[collection("one", "Profile one", false, folder("f1", "F1", vec![]))]);
+        seed(&store, "2", &[collection("two", "Profile two", false, folder("f2", "F2", vec![]))]);
+        let one = shim.account.collections_for_profile(1);
+        let two = shim.account.collections_for_profile(2);
+        assert_eq!(one.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["one"]);
+        assert_eq!(two.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["two"]);
+        assert!(shim.account.collections_for_profile(3).is_empty());
+    }
+
+    #[test]
+    fn home_has_one_pinned_first_row_per_collection_with_folder_cards() {
+        let (shim, store) = shim();
+        seed(&store, "1", &[
+            collection("normal", "Normal", false, folder("f1", "Folder 1", vec![addon_source()])),
+            collection("pinned", "Pinned", true, folder("f2", "Folder 2", vec![addon_source(), unknown_source()])),
+            NuvioCollection { id: "empty".into(), title: "Empty".into(), ..Default::default() },
+        ]);
+        let response = shim.handle(&request("/hubs", &[]));
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let hubs = body["MediaContainer"]["Hub"].as_array().unwrap();
+        let rows: Vec<_> = hubs.iter().filter(|h| {
+            h["hubIdentifier"].as_str().is_some_and(|id| id.starts_with("collection_"))
+        }).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["hubIdentifier"], "collection_pinned");
+        assert_eq!(rows[0]["key"], "/hubs/nuvio/collections/pinned");
+        assert_eq!(rows[1]["hubIdentifier"], "collection_normal");
+        let card = &rows[0]["Metadata"][0];
+        assert_eq!(card["guid"], "collection:pinned:f2");
+        assert_eq!(card["nuvioCollectionFolder"]["cardId"], "collection:pinned:f2");
+        assert_eq!(card["nuvioCollectionFolder"]["collectionId"], "pinned");
+        assert_eq!(card["nuvioCollectionFolder"]["folderId"], "f2");
+        assert_eq!(card["nuvioCollectionFolder"]["tileShape"], "SQUARE");
+        assert_eq!(card["thumb"], "https://img/folder.jpg", "folder art stays absolute and un-stamped");
+    }
+
+    #[test]
+    fn folder_endpoint_answers_the_header_and_degrades_unavailable_sources() {
+        let (shim, store) = shim();
+        seed(&store, "1", &[collection(
+            "c1", "Favoritos", false,
+            folder("f1", "Marvel", vec![addon_source(), unknown_source()]),
+        )]);
+        let response = shim.handle(&request(
+            "/nuvio/collections/folder",
+            &[("collection_id", "c1"), ("folder_id", "f1")],
+        ));
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["collectionTitle"], "Favoritos");
+        assert_eq!(body["folderTitle"], "Marvel");
+        assert_eq!(body["viewMode"], "TABBED_GRID");
+        assert_eq!(body["sources"].as_array().unwrap().len(), 2);
+
+        // A backend-less addon and an unknown provider are 200 with an inline notice, never a
+        // fatal folder error: the screen keeps the tabs and shows the source's own empty state.
+        let response = shim.handle(&request(
+            "/nuvio/collections/folder",
+            &[("collection_id", "c1"), ("folder_id", "f1"), ("source", "0")],
+        ));
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert!(body["Metadata"].as_array().unwrap().is_empty());
+        assert!(body["error"].as_str().is_some_and(|e| e.contains("addon")));
+        let response = shim.handle(&request(
+            "/nuvio/collections/folder",
+            &[("collection_id", "c1"), ("folder_id", "f1"), ("source", "1")],
+        ));
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert!(body["error"].as_str().is_some_and(|e| e.contains("Unsupported source provider")));
+    }
+
+    #[test]
+    fn sign_out_clears_account_collections_so_another_account_cannot_inherit_them() {
+        let (shim, store) = shim();
+        seed(&store, "1", &[collection("one", "One", false, folder("f1", "F1", vec![]))]);
+        seed(&store, "2", &[collection("two", "Two", false, folder("f2", "F2", vec![]))]);
+        shim.account.sign_out().unwrap();
+        assert!(plx_nuvio_store::collections::load_from(&store, "1").is_none());
+        assert!(plx_nuvio_store::collections::load_from(&store, "2").is_none());
+        assert!(shim.account.collections_for_profile(1).is_empty());
+    }
+
+    #[test]
+    fn a_switch_hold_reads_the_incoming_profiles_collections() {
+        let (shim, store) = shim();
+        seed(&store, "1", &[collection("one", "Profile one", false, folder("f1", "F1", vec![]))]);
+        seed(&store, "2", &[collection("two", "Profile two", false, folder("f2", "F2", vec![]))]);
+        assert_eq!(shim.nuvio_collections()[0].id, "one");
+        let hold_gen = shim.raise_switch_hold(2, None, "test: switching to profile two");
+        assert_eq!(shim.nuvio_collections()[0].id, "two", "the hold target, never the outgoing profile");
+        assert!(shim.clear_switch_hold_if_current(hold_gen));
+        assert_eq!(shim.nuvio_collections()[0].id, "one", "the seated profile resumes after the hold");
+    }
+
+    struct CatalogBackend;
+    impl Backend for CatalogBackend {
+        fn catalogs(&self) -> Vec<CatalogInfo> {
+            (0..6)
+                .map(|i| CatalogInfo {
+                    key: format!("addon/movie/c{i}"),
+                    title: format!("Catalog {i}"),
+                    type_: "movie".into(),
+                    genres: Vec::new(),
+                })
+                .collect()
+        }
+        fn catalog_page(&self, key: &str, skip: u32, _genre: Option<&str>) -> Fetch<MetaPreview> {
+            if skip > 0 {
+                return Fetch::ok(Vec::new(), 1, 1);
+            }
+            Fetch::ok(vec![MetaPreview {
+                id: format!("tt{key}"),
+                type_: "movie".into(),
+                name: format!("Title {key}"),
+                ..Default::default()
+            }], 1, 1)
+        }
+        fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
+        fn meta(&self, _type_: &str, _id: &str) -> Fetch<Meta> { Fetch::ok(Vec::new(), 0, 1) }
+        fn streams(&self, _type_: &str, _id: &str, _deadline: Duration, _on_batch: &mut dyn FnMut(&[Stream])) -> Vec<Stream> { Vec::new() }
+        fn subtitles(&self, _type_: &str, _id: &str) -> Vec<plx_stremio::model::Subtitle> { Vec::new() }
+        fn poster(&self, _id: &str, _original: Option<&str>) -> Option<String> { None }
+    }
+
+    fn window_request(start: &str, size: &str) -> Request {
+        request("/hubs", &[
+            ("X-Plex-Container-Start", start),
+            ("X-Plex-Container-Size", size),
+        ])
+    }
+
+    #[test]
+    fn hubs_windows_keep_every_collection_and_catalog_without_gaps() {
+        let store = temp_test_store();
+        seed(&store, "1", &[
+            collection("a", "A", false, folder("fa", "FA", vec![addon_source()])),
+            collection("b", "B", false, folder("fb", "FB", vec![addon_source()])),
+            collection("c", "C", false, folder("fc", "FC", vec![addon_source()])),
+        ]);
+        let shim = Arc::new(Shim::new(
+            Arc::new(CatalogBackend),
+            Config { store: Some(store), ..Default::default() },
+        ));
+        let mut seen = Vec::new();
+        let mut start = 0usize;
+        let mut total = 0usize;
+        for _ in 0..10 {
+            let start_s = start.to_string();
+            let response = shim.handle(&window_request(&start_s, "4"));
+            assert_eq!(response.status, 200);
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            total = body["MediaContainer"]["totalSize"].as_u64().unwrap() as usize;
+            let hubs = body["MediaContainer"]["Hub"].as_array().unwrap();
+            assert!(hubs.len() <= 4, "a window never overfills");
+            if hubs.is_empty() {
+                break;
+            }
+            seen.extend(hubs.iter().map(|h| h["hubIdentifier"].as_str().unwrap().to_string()));
+            start += hubs.len();
+            if start >= total {
+                break;
+            }
+        }
+        assert_eq!(total, 1 + 3 + 6, "Continue Watching + three collections + six catalogs");
+        assert_eq!(seen.len(), total, "every hub is visited exactly once");
+        assert_eq!(seen.iter().collect::<std::collections::HashSet<_>>().len(), total);
+        assert_eq!(seen[0], "home.continue");
+        assert!(seen[1..4].iter().all(|id| id.starts_with("collection_")));
+    }
+
+    #[test]
+    fn a_collection_hub_key_pages_its_folder_cards_in_the_pms_window() {
+        let store = temp_test_store();
+        let mut c = collection("c1", "Favoritos", false, folder("f0", "F0", vec![]));
+        c.folders = (0..5)
+            .map(|i| folder(&format!("f{i}"), &format!("F{i}"), vec![]))
+            .collect();
+        seed(&store, "1", &[c]);
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config { store: Some(store), ..Default::default() },
+        ));
+
+        let response = shim.handle(&request(
+            "/hubs/nuvio/collections/c1",
+            &[
+                ("X-Plex-Container-Start", "2"),
+                ("X-Plex-Container-Size", "2"),
+            ],
+        ));
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let mc = &body["MediaContainer"];
+        assert_eq!(mc["totalSize"], 5);
+        assert_eq!(mc["offset"], 2);
+        let rows = mc["Metadata"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["guid"], "collection:c1:f2");
+        assert_eq!(rows[0]["nuvioCollectionFolder"]["folderId"], "f2");
+        assert_eq!(rows[1]["guid"], "collection:c1:f3");
+
+        let missing = shim.handle(&request("/hubs/nuvio/collections/missing", &[]));
+        assert_eq!(missing.status, 200);
+        let body: Value = serde_json::from_slice(&missing.body).unwrap();
+        assert_eq!(body["MediaContainer"]["totalSize"], 0);
+        assert!(body["MediaContainer"]["Metadata"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_apps_home_hubs_window_returns_the_account_collections() {
+        let store = temp_test_store();
+        seed(&store, "1", &[collection(
+            "c1", "Favoritos", false,
+            folder("f1", "Marvel", vec![addon_source()]),
+        )]);
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config { store: Some(store), ..Default::default() },
+        ));
+        let response = shim.handle(&request(
+            "/hubs",
+            &[
+                ("count", "12"),
+                ("excludeContinueWatching", "1"),
+                ("X-Plex-Container-Start", "0"),
+                ("X-Plex-Container-Size", "16"),
+            ],
+        ));
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let ids: Vec<&str> = body["MediaContainer"]["Hub"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["hubIdentifier"].as_str())
+            .collect();
+        assert!(ids.contains(&"collection_c1"), "ids: {ids:?}");
+        assert_eq!(body["MediaContainer"]["offset"], 0);
+    }
+
+    struct CollectionSourceBackend {
+        seen: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+    }
+    impl Backend for CollectionSourceBackend {
+        fn catalogs(&self) -> Vec<CatalogInfo> { Vec::new() }
+        fn catalog_page(&self, _key: &str, _skip: u32, _genre: Option<&str>) -> Fetch<MetaPreview> {
+            Fetch::ok(Vec::new(), 1, 1)
+        }
+        fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
+        fn meta(&self, _type_: &str, _id: &str) -> Fetch<Meta> { Fetch::ok(Vec::new(), 0, 1) }
+        fn streams(&self, _type_: &str, _id: &str, _deadline: Duration, _on_batch: &mut dyn FnMut(&[Stream])) -> Vec<Stream> { Vec::new() }
+        fn subtitles(&self, _type_: &str, _id: &str) -> Vec<plx_stremio::model::Subtitle> { Vec::new() }
+        fn nuvio_collection_catalog(
+            &self,
+            _source: &plx_stremio::nuvio_collections::NuvioAddonSource,
+            skip: u32,
+            limit: u32,
+        ) -> Option<plx_stremio::model::Result<plx_stremio::nuvio_collections::NuvioSourcePage>> {
+            self.seen.lock().unwrap().push((skip, limit));
+            Some(Ok(plx_stremio::nuvio_collections::NuvioSourcePage {
+                items: vec![MetaPreview {
+                    id: format!("tt-source-{skip}"),
+                    type_: "movie".into(),
+                    name: "Source item".into(),
+                    ..Default::default()
+                }],
+                has_more: false,
+                next_skip: skip.saturating_add(1),
+            }))
+        }
+        fn poster(&self, _id: &str, _original: Option<&str>) -> Option<String> { None }
+    }
+
+    #[test]
+    fn folder_items_honour_the_shared_pms_container_window() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = temp_test_store();
+        seed(&store, "1", &[collection(
+            "c1", "Favoritos", false,
+            folder("f1", "Marvel", vec![addon_source()]),
+        )]);
+        let shim = Arc::new(Shim::new(
+            Arc::new(CollectionSourceBackend { seen: Arc::clone(&seen) }),
+            Config { store: Some(store), ..Default::default() },
+        ));
+        let response = shim.handle(&request(
+            "/nuvio/collections/folder",
+            &[
+                ("collection_id", "c1"),
+                ("folder_id", "f1"),
+                ("source", "0"),
+                ("X-Plex-Container-Start", "7"),
+                ("X-Plex-Container-Size", "13"),
+            ],
+        ));
+        assert_eq!(response.status, 200);
+        assert_eq!(*seen.lock().unwrap(), vec![(7, 13)]);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["Metadata"].as_array().unwrap().len(), 1);
+        assert_eq!(body["nextSkip"], 8);
+    }
+
+    #[test]
+    fn a_tmdb_source_item_uses_the_synthetic_detail_key_space() {
+        let (shim, _store) = shim();
+        let source = NuvioCollectionSource::Tmdb(NuvioTmdbSource {
+            tmdb_source_type: "DISCOVER".into(),
+            title: "Discover".into(),
+            tmdb_id: None,
+            media_type: NuvioMediaType::Movie,
+            sort_by: "popularity.desc".into(),
+            filters: Default::default(),
+        });
+        let item = MetaPreview {
+            id: "tmdb:603".into(),
+            type_: "movie".into(),
+            name: "The Matrix".into(),
+            ..Default::default()
+        };
+        let row = shim.nuvio_source_row(&source, &item);
+        assert_eq!(row["ratingKey"], "1000000603");
+        assert_eq!(row["key"], "/library/metadata/1000000603");
+        assert_eq!(row["librarySectionID"], 0);
     }
 }

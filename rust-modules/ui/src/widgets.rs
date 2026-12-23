@@ -1144,6 +1144,13 @@ pub fn card_fitted(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, ra
     // image work here would bypass on-screen admission, and pollute its history.
     if p.is_recording() { return; }
     let r = if focused { frame.scaled(scale) } else { frame };
+    // Fork Nuvio: a card whose account-level focus glow is off still lifts with the shared focus
+    // pop, but passes no glow factor to the card composite: the shader's ring, sheen and
+    // drop-shadow are all driven by that one scalar.
+    let f = match &art {
+        Art::Poster(Some(m)) | Art::Still(Some(m)) if !m.focus_glow => 0.0,
+        _ => f,
+    };
     // All card variants resolve inside their final placement scope. Neither the
     // screen nor its springs can forget to report a new positional expression.
     let image = led.unwrap_or_else(|| resolve_card_art_fitted(p, r, &art, fit));
@@ -1161,6 +1168,16 @@ pub fn card_fitted(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, ra
             // library drew skeletons for most tiles and OUR films for the few ratingKeys that
             // happen to collide — both servers number from 1, so collisions are the normal case.
             let ArtImage { tex: t, w: tw, h: th, backdrop, .. } = image;
+            if let Some(emoji) = m
+                .filter(|m| m.thumb.is_empty())
+                .and_then(|m| m.cover_emoji)
+                .filter(|e| !e.trim().is_empty())
+            {
+                // Fork Nuvio: a folder with no cover but an explicit emoji face draws the emoji
+                // on the absent-card ground instead of a neutral collection mark.
+                crate::collection_tile::draw_emoji(p, frame, r, rad, emoji);
+                return;
+            }
             if let Some(name) = neutral_collection_name(m.as_ref()) {
                 // A collection with no artwork of its own: nothing will ever resolve, so a skeleton
                 // would read as loading forever. It wears its mark and name instead, and no state

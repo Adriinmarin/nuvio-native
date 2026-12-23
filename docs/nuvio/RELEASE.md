@@ -74,6 +74,24 @@ agent reads this file and follows it; nothing is left to memory.
 Later releases advance the fork's own line: 0.1.1, 0.1.2, 0.2.0. The script, the two mirrored
 copies and the tag always carry the same number.
 
+## Pending notes for the next release
+
+The read-only Nuvio account collections feature is on the product branch but is **not** part of
+the published v0.1.7 note. When cutting the next fork version, add it to that release's
+`## What's new`:
+
+- **Your Nuvio collections, on the TV.** Nuvio account collections appear as Home shelves; opening
+  a folder shows its addon, TMDB and Trakt sources as tabs, with on-demand paging and normal
+  Detail/playback for every item. Collections are profile-scoped, pulled on sign-in and profile
+  switch, and saved per profile in the single `nuvio.redb`. Native is read-only: create, edit and
+  delete stay on the Nuvio web app. A failed pull keeps the last local mirror, and signing out or
+  changing account removes the old mirror. `pinToTop`, `tileShape`, `hideTitle`,
+  `focusGlowEnabled`, `heroBackdropUrl`, `titleLogoUrl`, `viewMode` and
+  `showAllTab` are honoured visually; `heroVideoUrl` and focus GIFs remain in the mirror but are
+  not autoplayed by the native folder screen.
+
+Do not edit the published v0.1.7 note (or its audit): published notes get errata, not edits.
+
 ## The five steps
 
 1. **Version.** Bump all three together: `pkg/appinfo.json`, `ipkroot/ctl/control`,

@@ -14,6 +14,9 @@ fn content(arg: &plx_screens::registry::ContentArg) -> Value {
         ContentArg::Filmography { sid, key } => json!({"filmography":[sid.raw(),key]}),
         ContentArg::Collection(id) => json!({"collection":[id.sid.raw(),id.rk,id.sec,id.tag,id.name]}),
         ContentArg::Catalog { hex } => json!({"catalog":plx_data::watchlist::encode_hex(hex)}),
+        // Fork Nuvio: account collection folder route argument.
+        ContentArg::NuvioCollectionFolder { collection_id, folder_id } =>
+            json!({"nuvio_collection_folder":[collection_id,folder_id]}),
     }
 }
 fn argument(arg: &plx_screens::registry::AppArg) -> Result<Value, &'static str> {

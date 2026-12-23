@@ -1328,6 +1328,10 @@ pub(super) fn return_from_player(
             AppArg::Content(plx_screens::registry::ContentArg::Filmography { key, .. }) =>
                 key.is_empty(),
             AppArg::Content(plx_screens::registry::ContentArg::Collection(id)) => id.is_identityless(),
+            // Fork Nuvio: a folder page is meaningful only with both stable account ids.
+            AppArg::Content(plx_screens::registry::ContentArg::NuvioCollectionFolder {
+                collection_id, folder_id,
+            }) => collection_id.is_empty() || folder_id.is_empty(),
             _ => false,
         }
     });

@@ -21,6 +21,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub mod pins;
 /// Local first-seen `addedAt` timestamps for addon content.
 pub mod added_at;
+/// Profile-scoped Nuvio account collections (complete JSON payload per profile).
+pub mod collections;
 
 /// the Nuvio half of Settings ▸ Privacy & data's "Delete all local data".
 /// Upstream's sweep cannot see this file, so without this module an erase signed out but left
@@ -98,6 +100,9 @@ pub const WATCH_OUTBOX: TableDefinition<&str, &[u8]> = TableDefinition::new("wat
 /// crate only holds the opaque bytes like every other table. Durable, not a cache:
 /// rows survive until the facade removes the torrent.
 pub const TORRENT_ENGINE: TableDefinition<&str, &[u8]> = TableDefinition::new("torrent_engine");
+/// Nuvio account collections, one canonical JSON payload per profile (`collections:<profile_id>`).
+/// Durable account state, never a cache and never expired.
+pub const NUVIO_COLLECTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("nuvio_collections");
 
 /// The tables of the single file. A new feature that needs durable state adds one here rather
 /// than a second file or a new DB8 kind.
@@ -130,6 +135,8 @@ pub enum Table {
     TrailerCache,
     /// Seedpipe `MetaStore` rows (records, info dicts, values) for torrent restore.
     TorrentEngine,
+    /// Profile-scoped Nuvio account collections (complete payload per profile).
+    NuvioCollections,
 }
 
 /// the TTL-aware metadata caches. `cache_get` returns `None` on a miss or an
@@ -167,6 +174,7 @@ impl Table {
             Self::CatalogCache => CATALOG_CACHE,
             Self::TrailerCache => TRAILER_CACHE,
             Self::TorrentEngine => TORRENT_ENGINE,
+            Self::NuvioCollections => NUVIO_COLLECTIONS,
         }
     }
 }

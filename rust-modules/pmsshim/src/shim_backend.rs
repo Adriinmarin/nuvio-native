@@ -184,6 +184,17 @@ pub trait Backend: Send + Sync {
     fn catalog_page(&self, key: &str, skip: u32, genre: Option<&str>) -> Fetch<MetaPreview>;
     /// Search across every search-capable catalog.
     fn search(&self, query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)>;
+    /// Resolve one Nuvio collection addon source (an installed addon's catalog by id + type).
+    /// `None` means this backend has no addon set (test fakes); the shim then degrades the tab
+    /// with a notice instead of treating it as a fatal folder error.
+    fn nuvio_collection_catalog(
+        &self,
+        _source: &plx_stremio::nuvio_collections::NuvioAddonSource,
+        _skip: u32,
+        _limit: u32,
+    ) -> Option<plx_stremio::model::Result<plx_stremio::nuvio_collections::NuvioSourcePage>> {
+        None
+    }
     fn meta(&self, type_: &str, id: &str) -> Fetch<Meta>;
     /// The first meta answer that carries a **content rating**, when the first answer does not.
     /// A provider can be authoritative for a runtime and silent about the certificate (Cinemeta
@@ -568,6 +579,14 @@ impl Backend for AddonBackend {
             log_search_fallback_once();
         }
         rows
+    }
+    fn nuvio_collection_catalog(
+        &self,
+        source: &plx_stremio::nuvio_collections::NuvioAddonSource,
+        skip: u32,
+        _limit: u32,
+    ) -> Option<plx_stremio::model::Result<plx_stremio::nuvio_collections::NuvioSourcePage>> {
+        Some(self.snapshot().catalog_for_source(source, skip))
     }
     fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
         if let Ok(meta) = self.snapshot().meta(type_, id) {

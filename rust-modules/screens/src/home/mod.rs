@@ -172,6 +172,10 @@ struct HubProjection {
     link: Option<plx_plex::plex::collections::CollectionRef>,
     /// The row's title, which the link above was classified from.
     title: String,
+    /// Fork Nuvio: the shelf style the row's cards are drawn in. Nearly every row uses the kind's
+    /// static style; a Nuvio collection row follows its first folder's `tileShape` (portrait,
+    /// square or landscape) so the collection card matches the account's editor.
+    style: RowStyle,
     /// The cards the projection was made from (an `Arc` clone each, none for a descriptor): the row
     /// is the same row, and needs no projecting again, while the next publication holds the very
     /// same cards (`Arc::ptr_eq`) in the same order. A pointer, not a rating key: a card the
@@ -1242,6 +1246,14 @@ impl HomeScreen {
                 _ => None,
             };
             seats.rebuilt(old_index);
+            // Fork Nuvio: a collection hub's folders choose the row's card shape; every other
+            // hub keeps its kind's static style.
+            let cards: Vec<Arc<PmsMovie>> = if placeholders {
+                Vec::new()
+            } else {
+                hub.items.iter().take(MAX_ITEMS).cloned().collect()
+            };
+            let style = collection_row_style(&cards).copied().unwrap_or_else(|| *style_of(&identity));
             rows.push(HubProjection {
                 identity,
                 group,
@@ -1249,12 +1261,13 @@ impl HomeScreen {
                 placeholders,
                 link,
                 title: hub.title.to_owned(),
-                cards: if placeholders { Vec::new() } else { hub.items.iter().take(MAX_ITEMS).cloned().collect() },
+                style,
                 deck: if is_deck && !placeholders {
-                    tile_facts::DeckKeys::of_all(hub.items.iter().take(MAX_ITEMS).map(|item| &**item))
+                    tile_facts::DeckKeys::of_all(cards.iter().map(|item| &**item))
                 } else {
                     Vec::new()
                 },
+                cards,
                 stale: false,
             });
         }
@@ -1268,7 +1281,7 @@ impl HomeScreen {
             for (row, projection) in rows.iter().enumerate() {
                 // a shelf stays with its identity, wherever the row went
                 let kept = matched[row].and_then(|old| old_shelves.get_mut(old)?.take());
-                let shelf = kept.unwrap_or_else(|| Shelf::new(self.entry, *style_of(&projection.identity)).cull_margin(GLOW_PAD)
+                let shelf = kept.unwrap_or_else(|| Shelf::new(self.entry, projection.style).cull_margin(GLOW_PAD)
                     .animate_landings(projection.identity == HomeHubIdentity::ContinueWatching));
                 self.grid.shelves.push(shelf);
             }
@@ -1796,9 +1809,9 @@ impl HomeScreen {
         }
     }
 
-    /// The row style row `row`'s shelf is drawn in ([`style_of`]).
-    fn row_style(&self, row: usize) -> &'static RowStyle {
-        self.rows.get(row).map_or(&RowStyle::HOME, |r| style_of(&r.identity))
+    /// Fork Nuvio: the projected row style (account collections may carry square/landscape).
+    fn row_style(&self, row: usize) -> RowStyle {
+        self.rows.get(row).map_or(RowStyle::HOME, |r| r.style)
     }
 
     /// **Is `row` the Continue Watching row standing at the head of the page?** Its stills are in
@@ -1832,11 +1845,12 @@ impl HomeScreen {
     }
 
     /// The shelf column's geometry over this page's rows ([`ShelfColumn`]).
-    fn column(&self) -> ShelfColumn<impl Fn(usize) -> HomeRowKind + '_> {
+    fn column(&self) -> ShelfColumn<impl Fn(usize) -> HomeRowKind + '_, impl Fn(usize) -> RowStyle + '_> {
         ShelfColumn {
             rows: self.rows.len(),
             policy: self.caption_policy,
             kind_of: move |i| self.rows.get(i).map_or(HomeRowKind::Poster, |r| row_kind(&r.identity)),
+            style_of: move |i| self.rows.get(i).map_or(RowStyle::HOME, |r| r.style),
         }
     }
 
@@ -1947,7 +1961,7 @@ impl HomeScreen {
         let mut flow = 0.0;
         for (shelf, hub) in self.grid.shelves.iter_mut().zip(rows) {
             shelf.set_base_y(top + flow - self.grid.scroll_y.pos * self.snap.pos);
-            flow += style_of(&hub.identity).pitch_fixed() + shelf.under_band();
+            flow += hub.style.pitch_fixed() + shelf.under_band();
         }
     }
 
@@ -2048,6 +2062,13 @@ impl HomeScreen {
         else {
             return HintInput::default();
         };
+        // Fork Nuvio: a collection folder is a door to its own page, not an item with a hold menu.
+        if self
+            .item_at(H::hubs(cx), row, col)
+            .is_some_and(|item| item.collection_folder.is_some())
+        {
+            return HintInput::default();
+        }
         let count = self.rows.get(row).map_or(0, |r| r.elems.len());
         let glide = self
             .grid
@@ -2354,8 +2375,12 @@ impl HomeScreen {
         let Some(item) = self.item_at(H::hubs(cx), row, col) else {
             return Handled::No;
         };
-        // A channel has no item menu: it is no library item (`KIND_LIVE_CHANNEL`).
-        if item.rk.is_empty() || plx_data::livetv::live_channel_of(item).is_some() {
+        // A channel has no item menu: it is no library item (`KIND_LIVE_CHANNEL`). A Nuvio
+        // collection folder is a door to its folder page and has no item actions either.
+        if item.rk.is_empty()
+            || item.collection_folder.is_some()
+            || plx_data::livetv::live_channel_of(item).is_some()
+        {
             return Handled::No;
         }
         fx.push(Fx::App(AppFx::Home(HomeReq::ItemMenu {
@@ -2520,6 +2545,17 @@ impl HomeScreen {
                 let Some(item) = self.item_at(view, row, col) else {
                     return;
                 };
+                // Fork Nuvio: an account collection folder is a door to its source-tabbed folder
+                // page, not a playable title; it carries its own stable ids in the wire object.
+                if let Some(folder) = &item.collection_folder {
+                    fx.push(Fx::App(AppFx::Content(ContentReq::Push(
+                        ContentArg::NuvioCollectionFolder {
+                            collection_id: folder.collection_id.clone(),
+                            folder_id: folder.folder_id.clone(),
+                        },
+                    ))));
+                    return;
+                }
                 // A channel tunes: the typed play is the whole request, and no Home request goes with it.
                 if let Some((dvr, channel)) = plx_data::livetv::live_channel_of(item) {
                     fx.push(Fx::App(AppFx::Content(ContentReq::Play {
@@ -3235,7 +3271,7 @@ impl<H: HomeLike> Focusable<H> for HomeScreen {
                     MARGIN_X,
                     top + CARD_DY,
                     SCR_W - 2.0 * MARGIN_X,
-                    style_of(&projection.identity).h + plx_ui::caption_policy::band_h(&hub_policy(&projection.identity, self.caption_policy)),
+                    projection.style.h + plx_ui::caption_policy::band_h(&hub_policy(&projection.identity, self.caption_policy)),
                 ),
                 len: projection.elems.len(),
                 elem: ElemKind::Card,
@@ -3357,7 +3393,7 @@ impl<H: HomeLike> Focusable<H> for HomeScreen {
                 let y = GRID_TOP_Y + self.shelf_top(row, Some(focus_row), self.band_open_at(Some(focus_row))) - self.grid.scroll_target;
                 let style = self.row_style(row);
                 let base = Rect::new(
-                    card_x(style, col, self.grid.scroll_x(row)),
+                    card_x(&style, col, self.grid.scroll_x(row)),
                     y + CARD_DY,
                     style.w,
                     style.h,
@@ -3969,7 +4005,7 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
                         {
                             let count = hub.elems.len();
                             let scroll = ui_cards::scroll_into_view(shelf.scroll(), col, count,
-                                style_of(&hub.identity).w, style_of(&hub.identity).gap, SCR_W - 2.0 * MARGIN_X);
+                                hub.style.w, hub.style.gap, SCR_W - 2.0 * MARGIN_X);
                             shelf.restore_scroll(scroll, count);
                         }
                         self.grid.scroll_target = self.rest_scroll_of(row);
@@ -4475,6 +4511,21 @@ fn kind_style(kind: HomeRowKind) -> &'static RowStyle {
 fn style_of(identity: &HomeHubIdentity) -> &'static RowStyle {
     kind_style(row_kind(identity))
 }
+
+/// Fork Nuvio: a Nuvio account-collection shelf follows its first folder's `tileShape`. The account editor
+/// writes one shape for the normal case; if a collection mixes shapes the first one names the row
+/// (the original lays cards out individually, while Home's shared `Shelf` has one pitch per row).
+fn collection_row_style(cards: &[Arc<PmsMovie>]) -> Option<&'static RowStyle> {
+    let shape = cards
+        .iter()
+        .find_map(|m| m.collection_folder.as_ref())
+        .map(|folder| folder.tile_shape.trim().to_ascii_uppercase())?;
+    Some(match shape.as_str() {
+        "SQUARE" => &RowStyle::COLLECTION_SQUARE,
+        "LANDSCAPE" | "WIDE" => &RowStyle::COLLECTION_LANDSCAPE,
+        _ => &RowStyle::HOME,
+    })
+}
 fn heading_y(row_y: f32, lift: f32) -> f32 {
     row_y - TITLE_DY - lift
 }
@@ -4518,22 +4569,24 @@ fn band_open_of(deck: bool, policy: plx_ui::caption_policy::CaptionPolicy) -> f3
 /// ([`ShelfColumn::max_scroll`]).
 const DOCUMENT_END_PAD: f32 = 60.0;
 
-/// **Home's shelf column: the page's rows stacked, each at its OWN pitch** (the Continue Watching
-/// row of stills and Live TV channel plates are shorter than a poster shelf,
-/// [`RowStyle::pitch_fixed`]). `kind_of(i)` says which style and caption band row `i` uses. Every
-/// number here is the shared rule over those pitches ([`ui_cards::settled_top_by`],
+/// Fork Nuvio: **Home's shelf column: the page's rows stacked, each at its OWN pitch** (the
+/// Continue Watching row of stills, Live TV channel plates and Nuvio collection folders with a
+/// square or landscape shape are not the ordinary poster shelf, [`RowStyle::pitch_fixed`]). `kind_of(i)` says which
+/// caption band row `i` uses and `style_of(i)` its projected card geometry. Every number here is
+/// the shared rule over those pitches ([`ui_cards::settled_top_by`],
 /// [`ui_cards::grid_rest_scroll_at`]); the page and its tests read this one type, never a
 /// uniform-pitch copy of it.
-struct ShelfColumn<K: Fn(usize) -> HomeRowKind> {
+struct ShelfColumn<K: Fn(usize) -> HomeRowKind, S: Fn(usize) -> RowStyle> {
     rows: usize,
     policy: plx_ui::caption_policy::CaptionPolicy,
     kind_of: K,
+    style_of: S,
 }
 
-impl<K: Fn(usize) -> HomeRowKind> ShelfColumn<K> {
-    /// The row style row `row`'s shelf is drawn in ([`style_of`]).
-    fn style(&self, row: usize) -> &'static RowStyle {
-        kind_style((self.kind_of)(row))
+impl<K: Fn(usize) -> HomeRowKind, S: Fn(usize) -> RowStyle> ShelfColumn<K, S> {
+    /// The row style row `row`'s shelf is drawn in.
+    fn style(&self, row: usize) -> RowStyle {
+        (self.style_of)(row)
     }
 
     /// **The SETTLED top of shelf `row`**, with `band_row`'s band open by `open` and every other
@@ -4995,9 +5048,16 @@ impl<H: HomeLike> CardSource<H> for HomeCards<'_, '_, '_> {
         self.item(i).map(|m| Cow::Borrowed(m.rk.as_str()))
     }
 
-    /// The item's own title: the Continue Watching deck draws no label block under its stills.
+    /// Fork Nuvio: the item's own title. A hidden-title collection folder keeps its folder name
+    /// for accessibility even though the visual caption is suppressed.
     fn a11y_title(&self, i: usize) -> Option<Cow<'_, str>> {
-        self.item(i).map(|m| Cow::Borrowed(m.title.as_str()))
+        let item = self.item(i)?;
+        if let Some(folder) = &item.collection_folder {
+            if !folder.folder_title.trim().is_empty() {
+                return Some(Cow::Borrowed(folder.folder_title.as_str()));
+            }
+        }
+        Some(Cow::Borrowed(item.title.as_str()))
     }
 
     /// The card the PICTURE shows focused: none until the dive has made the shelves the picture,
@@ -5029,6 +5089,25 @@ impl<H: HomeLike> CardSource<H> for HomeCards<'_, '_, '_> {
     fn label(&self, i: usize) -> ui_cards::TileLabel {
         let Some(item) = self.item(i) else { return ui_cards::TileLabel::default() };
         if self.deck() { return ui_cards::TileLabel::default() }
+        // Fork Nuvio: a collection folder marked `hideTitle` draws no caption under its card; the
+        // folder name remains its accessible name and the folder page's heading.
+        if let Some(folder) = &item.collection_folder {
+            if folder.hide_title {
+                return ui_cards::TileLabel::default();
+            }
+            // The original card copy names the folder over its collection, not a PMS member
+            // count. Keep the app's Under posters switches for title and details, but supply the
+            // folder's own collection title as the details line instead of the generic count.
+            let facts = plx_ui::caption_policy::CaptionFacts {
+                title: Some(folder.folder_title.clone()),
+                ..Default::default()
+            };
+            return crate::registry::captions::label(
+                &self.home.caption_policy,
+                &facts,
+                Some(folder.collection_title.clone()),
+            );
+        }
         if self.live() {
             if let Some(ch) = self.channel(i) {
                 return crate::registry::captions::recent_channel_label(ch, self.wall);

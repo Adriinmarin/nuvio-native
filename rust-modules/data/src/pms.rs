@@ -196,6 +196,10 @@ pub struct PmsMovie {
     /// to caption a library grid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort_info: Option<SortInfo>,
+    /// Fork Nuvio: a Nuvio account collection folder card. Home routes this card to the folder
+    /// screen by `(collection_id, folder_id)` instead of opening a normal Detail page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_folder: Option<plx_plex::plex::NuvioCollectionFolderWire>,
 }
 
 // Remote derive keeps the field rules in one place while allowing non-inlined trait entry
@@ -625,6 +629,7 @@ pub fn parse_item(it: &plx_plex::plex::Metadata, sid: ServerId) -> PmsMovie {
     m.aired = clean(&it.originally_available_at);
     m.guid = it.guid_hex();
     m.show_guid = it.show_guid_hex();
+    m.collection_folder = it.nuvio_collection_folder.clone();
     m.kind = match it.kind.as_str() {
         "show" => KIND_SHOW,
         "season" => 2,
@@ -2357,9 +2362,11 @@ fn project(
 /// the row for want of a title made an untitled season vanish from "Recently Added Seasons" and
 /// reappear the moment it was titled.
 pub(crate) fn shelf_card(it: &plx_plex::plex::Metadata, sid: ServerId) -> Option<PmsMovie> {
-    if !listable(&it.kind) { return None; }
+    // Fork Nuvio: a Nuvio account collection folder is a `collection`-kind Home card with its own
+    // additive wire object (and may have no cover art). It is a door, not a PMS collection row.
+    if !listable(&it.kind) && it.nuvio_collection_folder.is_none() { return None; }
     let m = parse_item(it, sid);
-    (!m.thumb.is_empty()).then_some(m)
+    (!m.thumb.is_empty() || m.collection_folder.is_some()).then_some(m)
 }
 
 /// The Continue Watching deck of `out`, from the dedicated hub.

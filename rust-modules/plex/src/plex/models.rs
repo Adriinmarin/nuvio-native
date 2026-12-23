@@ -390,12 +390,47 @@ pub struct MetadataImage {
     url: String,
 }
 
+/// Fork Nuvio: the extra folder-card facts a Nuvio account collection carries on a Home shelf.
+/// PMS has no equivalent — a Plex collection is a flat set of titles — so the shim publishes this
+/// one additive JSON object inside each folder card's `Metadata` row. The parser keeps it intact
+/// for Home's card routing and the folder screen; no existing PMS field is repurposed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NuvioCollectionFolderWire {
+    pub collection_id: String,
+    pub collection_title: String,
+    pub folder_id: String,
+    pub folder_title: String,
+    /// Stable card identity: `collection:<collection_id>:<folder_id>`.
+    pub card_id: String,
+    pub tile_shape: String,
+    pub hide_title: bool,
+    pub focus_glow_enabled: bool,
+    pub view_mode: String,
+    pub show_all_tab: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_gif_url: Option<String>,
+    pub focus_gif_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_emoji: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hero_backdrop_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hero_video_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title_logo_url: Option<String>,
+}
+
 /// The movie/show/season/episode item. Missing fields default (Plex omits optionals).
 #[derive(Deserialize, Default)]
 pub struct Metadata {
     /// Only on a read that asked `includePreferences=1` — see [`Preferences`].
     #[serde(rename = "Preferences", default)]
     pub preferences: Preferences,
+    /// Fork Nuvio: additive folder-card facts for an account collection Home row. Absent on every
+    /// real Plex item and on every ordinary Nuvio catalog row.
+    #[serde(rename = "nuvioCollectionFolder", default)]
+    pub nuvio_collection_folder: Option<NuvioCollectionFolderWire>,
     #[serde(rename = "type", default)]
     pub kind: String, // movie|show|season|episode|clip
     #[serde(rename = "ratingKey", default)]

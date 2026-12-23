@@ -4060,12 +4060,20 @@ impl Bridge<'_> {
         use plx_machine::machine::{Addr, MachineId, RequestId};
         use plx_screens::registry::{NuvioReply, NuvioReq, NuvioResult};
         let NuvioReply { to, request: correlation } = match &request {
-            NuvioReq::Streams { reply, .. } | NuvioReq::Select { reply, .. } | NuvioReq::MyList { reply, .. } => *reply,
+            NuvioReq::Streams { reply, .. }
+            | NuvioReq::Select { reply, .. }
+            | NuvioReq::MyList { reply, .. }
+            // Fork Nuvio: the collection folder requests carry addressed replies too.
+            | NuvioReq::CollectionFolder { reply, .. }
+            | NuvioReq::CollectionFolderItems { reply, .. } => *reply,
         };
         let terminal = match &request {
             NuvioReq::Streams { .. } => NuvioResult::Streams(None),
             NuvioReq::Select { .. } => NuvioResult::Selected(false),
             NuvioReq::MyList { .. } => NuvioResult::MyList(None),
+            // Fork Nuvio: a refused worker still owes the folder screen one terminal answer.
+            NuvioReq::CollectionFolder { .. } => NuvioResult::CollectionFolder(None),
+            NuvioReq::CollectionFolderItems { .. } => NuvioResult::CollectionFolderItems(None),
         };
         let addr = Addr { to, req: RequestId(correlation) };
         // Fork Nuvio: the typed-effect refactor moved Nuvio IO off the screen, but the
@@ -4102,6 +4110,23 @@ impl Bridge<'_> {
                 let state = plx_plex::plex::client_for(sid).and_then(|c| c.nuvio_library(&rk, saved));
                 emit(NuvioResult::MyList(state));
             }),
+            // Fork Nuvio: account collection folder metadata and source pages run off the frame.
+            NuvioReq::CollectionFolder { collection_id, folder_id, .. } => {
+                let client = plx_plex::plex::client_opt();
+                plx_base::task::spawn("nuvio-collection-folder", move || {
+                    let info = client.and_then(|c| c.nuvio_collection_folder(&collection_id, &folder_id));
+                    emit(NuvioResult::CollectionFolder(info));
+                })
+            }
+            NuvioReq::CollectionFolderItems { collection_id, folder_id, source_index, skip, limit, .. } => {
+                let client = plx_plex::plex::client_opt();
+                plx_base::task::spawn("nuvio-collection-folder-items", move || {
+                    let page = client.and_then(|c| {
+                        c.nuvio_collection_folder_items(&collection_id, &folder_id, source_index, skip, limit)
+                    });
+                    emit(NuvioResult::CollectionFolderItems(page));
+                })
+            }
         };
         if spawned.is_none() {
             if let Ok(mut results) = self.retained.nuvio_results.lock() {

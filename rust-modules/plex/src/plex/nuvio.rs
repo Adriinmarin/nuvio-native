@@ -1,6 +1,8 @@
 //! Credential-free stream summaries and selection on the in-process Nuvio server.
 use super::Client;
+use super::Metadata;
 use super::client::QueryBuilder;
+use super::paging::{paged_path, PageReq};
 
 #[derive(Clone, Default, Debug, PartialEq, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -78,6 +80,52 @@ pub struct StreamSubtitle {
     pub codec: Option<String>,
 }
 
+/// One Nuvio folder source as a tab the folder screen can render.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NuvioCollectionFolderSource {
+    /// Zero-based source position in the folder; `-1` is the synthetic All tab.
+    pub index: i32,
+    pub title: String,
+    pub provider: String,
+    pub available: bool,
+}
+
+/// The folder header and its source tabs. The shim answers this from the durable account mirror;
+/// no source fetch happens until the screen asks for a tab's items.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NuvioCollectionFolderInfo {
+    pub collection_id: String,
+    pub collection_title: String,
+    pub folder_id: String,
+    pub folder_title: String,
+    pub view_mode: String,
+    pub show_all_tab: bool,
+    pub tile_shape: String,
+    pub hide_title: bool,
+    pub focus_glow_enabled: bool,
+    pub cover_emoji: Option<String>,
+    pub cover_image_url: Option<String>,
+    pub hero_backdrop_url: Option<String>,
+    pub hero_video_url: Option<String>,
+    pub title_logo_url: Option<String>,
+    pub sources: Vec<NuvioCollectionFolderSource>,
+}
+
+/// One page of a folder source, already in PMS `Metadata[]` shape so the screen maps it through
+/// the same `plx_data::pms::parse_item` path every other catalog card uses.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NuvioCollectionFolderPage {
+    #[serde(rename = "Metadata")]
+    pub metadata: Vec<Metadata>,
+    pub offset: usize,
+    pub next_skip: usize,
+    pub has_more: bool,
+    pub error: Option<String>,
+}
+
 impl Client {
     pub fn is_nuvio(&self) -> bool {
         self.machine_id() == "nuvionative-pmsshim-0001"
@@ -105,6 +153,44 @@ impl Client {
     pub fn all_leaves(&self, rk: &str) -> Option<super::MediaContainer> {
         if !self.is_nuvio() { return None; }
         self.get_json(&format!("/library/metadata/{rk}/allLeaves"))
+    }
+
+    /// `GET /nuvio/collections/folder`: the durable account mirror's header and source tabs for
+    /// one folder. This is metadata only; no addon/TMDB/Trakt request is made here.
+    pub fn nuvio_collection_folder(
+        &self,
+        collection_id: &str,
+        folder_id: &str,
+    ) -> Option<NuvioCollectionFolderInfo> {
+        if !self.is_nuvio() { return None; }
+        let path = QueryBuilder::new("/nuvio/collections/folder")
+            .str("collection_id", collection_id)
+            .str("folder_id", folder_id)
+            .build();
+        serde_json::from_slice(&self.get_bytes(&path)?).ok()
+    }
+
+    /// `GET /nuvio/collections/folder?source=…&skip=…&limit=…`: one page of a folder source.
+    /// `source_index == -1` addresses the synthetic All tab. The shim returns the already-resolved
+    /// `Metadata[]` rows and pagination facts; the caller maps them through `parse_item`.
+    pub fn nuvio_collection_folder_items(
+        &self,
+        collection_id: &str,
+        folder_id: &str,
+        source_index: i32,
+        skip: usize,
+        limit: usize,
+    ) -> Option<NuvioCollectionFolderPage> {
+        if !self.is_nuvio() { return None; }
+        let base = QueryBuilder::new("/nuvio/collections/folder")
+            .str("collection_id", collection_id)
+            .str("folder_id", folder_id)
+            .int("source", i64::from(source_index))
+            .build();
+        // Follow the PMS window convention (X-Plex-Container-Start/Size) rather than
+        // reintroducing a private skip/limit spelling: the shim reads the same window.
+        let path = paged_path(&base, PageReq { start: skip, size: limit });
+        serde_json::from_slice(&self.get_bytes(&path)?).ok()
     }
 
     pub fn nuvio_select(&self, rk: &str, index: usize) -> bool {

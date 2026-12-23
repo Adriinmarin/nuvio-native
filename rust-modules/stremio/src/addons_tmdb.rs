@@ -410,6 +410,62 @@ pub struct TmdbCombinedCredits {
     pub crew: Vec<TmdbCredit>,
 }
 
+/// One item in a TMDB list or discover response. TMDB spells a film's title/date as
+/// `title`/`release_date` and a show's as `name`/`first_air_date`, so both spellings live here
+/// and the collection source maps the known `media_type`/requested type to the Stremio shape.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmdbSourceItem {
+    pub id: u64,
+    pub title: Option<String>,
+    pub name: Option<String>,
+    pub original_title: Option<String>,
+    pub original_name: Option<String>,
+    pub overview: Option<String>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub release_date: Option<String>,
+    pub first_air_date: Option<String>,
+    pub vote_average: Option<f64>,
+    pub vote_count: Option<u64>,
+    pub media_type: Option<String>,
+}
+
+impl TmdbSourceItem {
+    pub fn display_title(&self) -> &str {
+        [self.title.as_deref(), self.name.as_deref(), self.original_title.as_deref(), self.original_name.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|title| !title.is_empty())
+            .unwrap_or("")
+    }
+
+    pub fn display_date(&self) -> Option<&str> {
+        [self.release_date.as_deref(), self.first_air_date.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|date| !date.is_empty())
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmdbListResponse {
+    pub page: u32,
+    pub total_pages: u32,
+    pub items: Vec<TmdbSourceItem>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmdbDiscoverResponse {
+    pub page: u32,
+    pub total_pages: u32,
+    pub results: Vec<TmdbSourceItem>,
+}
+
 // ---- wire helpers ---------------------------------------------------------------------------
 
 #[derive(Default, Deserialize)]
@@ -653,6 +709,39 @@ impl TmdbClient {
     /// `/collection/{id}` — the franchise a movie's `belongs_to_collection` names.
     pub fn collection_details(&self, id: u64) -> Result<TmdbCollection> {
         self.get(&format!("/collection/{id}"))
+    }
+
+    /// One page of a TMDB user list (`GET /list/{id}`). Items may mix movies and shows; the
+    /// collection source supplies the fallback media type.
+    pub fn list_page(&self, id: u64, page: u32) -> Result<TmdbListResponse> {
+        let page = page.max(1);
+        self.get(&format!("/list/{id}?page={page}"))
+    }
+
+    /// One page of a TMDB discover query. `query` is already a list of wire query parameters
+    /// (`sort_by`, `with_genres`, …), encoded here so callers never hand-build URLs. The endpoint
+    /// is shared by TMDB `COMPANY`, `NETWORK` and `DISCOVER` collection sources.
+    pub fn discover_page(
+        &self,
+        media_type: &str,
+        query: &[(String, String)],
+        page: u32,
+    ) -> Result<TmdbDiscoverResponse> {
+        let media_type = match media_type {
+            "tv" | "TV" | "series" | "show" => "tv",
+            _ => "movie",
+        };
+        let mut path = format!("/discover/{media_type}?page={}&language=en-US", page.max(1));
+        for (key, value) in query {
+            if key.trim().is_empty() || value.trim().is_empty() {
+                continue;
+            }
+            path.push('&');
+            path.push_str(&addon_http::encode_component(key));
+            path.push('=');
+            path.push_str(&addon_http::encode_component(value));
+        }
+        self.get(&path)
     }
 }
 
